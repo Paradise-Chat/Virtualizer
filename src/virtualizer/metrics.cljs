@@ -1,78 +1,168 @@
-(ns virtualizer.metrics
-  (:require [cljs.core.async :as async :refer [put! chan sliding-buffer close! <! go-loop]]
-            [reagent.core :as r]))
+(ns ^:virtualizer/skip virtualizer.metrics
+  (:require [reagent.core :as r]))
 
-(defn create-item-observer [!latest-items !measured]
-  (let [!pending-updates (atom {})
-        !flush-timer     (atom nil)
-        flush-updates!   (fn []
-                           (let [updates @!pending-updates]
-                             (when (seq updates)
-                               (reset! !pending-updates {})
-                               (swap! !measured merge updates)
-                               (r/flush))))
-        obs (js/ResizeObserver.
-             (fn [entries]
-               (let [measured-cache @!measured
-                     updates (reduce
-                              (fn [acc entry]
-                                (let [el    (.-target entry)
-                                      id    (or (.getAttribute el "data-item-id")
-                                                (.getAttribute el "data-event-id"))
-                                      dom-h (.-offsetHeight el)]
-                                  (if (and id (pos? dom-h))
-                                    (let [current-measured (get measured-cache id)
-                                          raw-layout-h     (.getAttribute el "data-layout-height")
-                                          layout-h         (if raw-layout-h (js/parseFloat raw-layout-h) 0)
-                                          used-h           (or current-measured layout-h)
-                                          diff             (js/Math.abs (- dom-h used-h))
-                                          dom-h-round      (js/Math.round dom-h)]
-                                      (if (and (> diff 2) (not= current-measured dom-h-round))
-                                        (assoc acc id dom-h-round)
-                                        acc))
+(defn check-item-element! [el measured-cache]
+  (let [id       (or (.getAttribute el "data-item-id")
+                     (.getAttribute el "data-event-id"))
+        layout-w (js/parseFloat (or (.getAttribute el "data-layout-width") "0"))
+        rect     (.getBoundingClientRect el)
+        dom-w    (.-width rect)
+        dom-h    (.-height rect)]
+    (when (and id
+               (pos? dom-h)
+               (pos? dom-w)
+               (or (zero? layout-w)
+                   (<= (js/Math.abs (- layout-w dom-w)) 1.5)))
+      (let [entry            (get measured-cache id)
+            current-measured (if (map? entry) (:height entry) entry)
+            raw-layout-h     (.getAttribute el "data-layout-height")
+            raw-calc-h       (.getAttribute el "data-calc-height")
+            ast-ver          (or (.getAttribute el "data-ast-version") "")
+            layout-h         (if raw-layout-h (js/parseFloat raw-layout-h) 0)
+            calc-h           (if raw-calc-h (js/parseFloat raw-calc-h) layout-h)
+            used-h           (or current-measured layout-h)
+            diff             (js/Math.abs (- dom-h used-h))
+            calc-diff        (js/Math.abs (- dom-h calc-h))]
+        (cond
+          (and (some? current-measured) (<= calc-diff 0.75))
+          [id :clear]
 
-                                    acc)))
-                              {} entries)]
-                 (when (seq updates)
-                   (swap! !pending-updates merge updates)
-                   (when-let [timer @!flush-timer] (js/cancelAnimationFrame timer))
-                   (reset! !flush-timer (js/requestAnimationFrame flush-updates!))))))]
-    {:observer obs :channel nil}))
+          (and (> diff 0.75)
+               (or (nil? current-measured)
+                   (> (js/Math.abs (- dom-h current-measured)) 0.5)))
+          [id {:height      dom-h
+               :calc-height calc-h
+               :ast-version ast-ver}]
+
+          :else nil)))))
+
+(defn prune-stale-measurements [measured-map items-map]
+  (if (empty? measured-map)
+    measured-map
+    (reduce-kv
+     (fn [acc id entry]
+       (if-let [item (get items-map id)]
+         (if (map? entry)
+           (let [item-ver  (str (:ast-version item ""))
+                 entry-ver (str (:ast-version entry ""))
+                 item-calc (:calc-height item)
+                 same-ver? (or (empty? item-ver) (empty? entry-ver) (= item-ver entry-ver))
+                 same-calc? (or (nil? item-calc)
+                                (nil? (:calc-height entry))
+                                (<= (js/Math.abs (- item-calc (:calc-height entry))) 0.5))]
+             (if (and same-ver? same-calc?)
+               acc
+               (dissoc acc id)))
+           acc)
+         acc))
+     measured-map
+     measured-map)))
+
+(defn export-heights [measured-map]
+  (if (empty? measured-map)
+    {}
+    (reduce-kv
+     (fn [acc id entry]
+       (assoc acc id (if (map? entry) (:height entry) entry)))
+     {}
+     measured-map)))
+
+(defn- apply-measurement-updates [measured-map updates]
+  (reduce-kv
+   (fn [m id v]
+     (if (= v :clear)
+       (dissoc m id)
+       (assoc m id v)))
+   measured-map
+   updates))
+
+(defn create-item-observer
+  ([!latest-items !measured]
+   (create-item-observer !latest-items !measured nil))
+  ([_!latest-items !measured on-dom-resize!]
+   (let [!pending-updates (atom {})
+         !flush-scheduled (atom false)
+         flush-updates!   (fn []
+                            (reset! !flush-scheduled false)
+                            (let [updates @!pending-updates]
+                              (when (seq updates)
+                                (reset! !pending-updates {})
+                                (swap! !measured apply-measurement-updates updates)
+                                (r/flush))))
+         schedule-flush!  (fn []
+                            (when-not @!flush-scheduled
+                              (reset! !flush-scheduled true)
+                              (js/queueMicrotask flush-updates!)))
+         queue-measurement! (fn [id entry]
+                              (swap! !pending-updates assoc id entry)
+                              (schedule-flush!))
+         obs (js/ResizeObserver.
+              (fn [entries]
+                (when on-dom-resize!
+                  (on-dom-resize!))
+                (let [measured-cache @!measured
+                      updates        (reduce
+                                      (fn [acc entry]
+                                        (if-let [[id val] (check-item-element! (.-target entry) measured-cache)]
+                                          (assoc acc id val)
+                                          acc))
+                                      {} entries)]
+                  (when (seq updates)
+                    (swap! !pending-updates merge updates)
+                    (schedule-flush!)))))]
+     {:observer          obs
+      :channel           nil
+      :clear-pending!    (fn []
+                           (reset! !pending-updates {})
+                           (reset! !flush-scheduled false))
+      :check-element-fn! (fn [el]
+                           (when el
+                             (when-let [[id val] (check-item-element! el @!measured)]
+                               (queue-measurement! id val))))})))
 
 (defn create-theme-observer [!theme-metrics extract-metrics-fn]
   (if-not extract-metrics-fn
     nil
-    (let [ch  (chan (sliding-buffer 1))
-          obs (js/ResizeObserver. (fn [entries] (put! ch entries)))]
-      (go-loop []
-        (when-let [entries (<! ch)]
-          (let [new-metrics (reduce extract-metrics-fn @!theme-metrics entries)]
-            (when (not= new-metrics @!theme-metrics)
-              (js/requestAnimationFrame
-               (fn [] (reset! !theme-metrics new-metrics)))))
-          (recur)))
-      {:observer obs :channel ch})))
-
-
-
-
+    (let [!pending (atom [])
+          !timer   (atom nil)
+          obs      (js/ResizeObserver.
+                    (fn [entries]
+                      (swap! !pending into (array-seq entries))
+                      (when-not @!timer
+                        (reset! !timer
+                                (js/requestAnimationFrame
+                                 (fn []
+                                   (reset! !timer nil)
+                                   (let [batch       @!pending
+                                         _           (reset! !pending [])
+                                         new-metrics (reduce extract-metrics-fn @!theme-metrics batch)]
+                                     (when (not= new-metrics @!theme-metrics)
+                                       (reset! !theme-metrics new-metrics)
+                                       (r/flush)))))))))]
+      {:observer obs :channel nil})))
 
 (defn create-container-observer
   ([!container-width]
    (create-container-observer !container-width nil))
   ([!container-width !client-height]
-   (let [ch  (chan (sliding-buffer 1))
-         obs (js/ResizeObserver. (fn [entries] (put! ch entries)))]
-     (go-loop []
-       (when-let [entries (<! ch)]
-         (js/requestAnimationFrame
-          (fn []
-            (let [el (.-target (aget entries 0))]
-              (reset! !container-width (.-clientWidth el))
-              (when !client-height
-                (reset! !client-height (.-clientHeight el))))))
-         (recur)))
-     {:observer obs :channel ch})))
+   (let [!timer (atom nil)
+         obs    (js/ResizeObserver.
+                 (fn [entries]
+                   (let [el (.-target (aget entries 0))
+                         cw (.-clientWidth el)
+                         ch (.-clientHeight el)]
+                     (when-let [t @!timer]
+                       (js/cancelAnimationFrame t))
+                     (reset! !timer
+                             (js/requestAnimationFrame
+                              (fn []
+                                (reset! !timer nil)
+                                (when (and (pos? cw) (not= cw @!container-width))
+                                  (reset! !container-width cw))
+                                (when (and !client-height (pos? ch) (not= ch @!client-height))
+                                  (reset! !client-height ch))
+                                (r/flush)))))))]
+     {:observer obs :channel nil})))
 
 (defn observe! [obs-map el]
   (when (and obs-map el (:observer obs-map))
@@ -84,5 +174,5 @@
 
 (defn disconnect-all! [obs-map]
   (when obs-map
-    (when-let [o (:observer obs-map)] (.disconnect o))
-    (when-let [c (:channel obs-map)] (close! c))))
+    (when-let [clear-fn (:clear-pending! obs-map)] (clear-fn))
+    (when-let [o (:observer obs-map)] (.disconnect o))))
