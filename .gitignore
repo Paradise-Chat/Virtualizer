@@ -1,2 +1,8 @@
 .lsp
 .clj-kondo
+.cpcache
+paradise
+node_modules/
+.shadow-cljs
+src-gen/
+resources/public/js/*
