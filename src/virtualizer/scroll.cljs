@@ -1,141 +1,177 @@
-(ns virtualizer.scroll
-  (:require [reagent.core :as r]
-            [clojure.string :as str]
-            [cljs.core.async :as async :refer [put! chan sliding-buffer close! <! go-loop]]
-            [virtualizer.layout :as layout]))
+(ns ^:virtualizer/skip virtualizer.scroll)
 
-(defn create-scroll-state []
-  {:!anchor                  (atom {:id nil :offset 0 :anchor-bottom 0 :total-height 0})
-   :!current-height          (atom 0)
-   :!current-positioned      (atom [])
-   :!current-focus           (atom false)
-   :!current-was-loading-fwd (atom false)
-   :!prev-loading-fwd        (atom false)
-   :!dist-bottom             (r/atom 0)
-   :!at-bottom?              (r/atom true)
-   :!show-jump?              (r/atom false)
-   :!initialized?            (r/atom false)
-   :!scroll-top              (atom 0)
-   :!client-height           (atom 800)
-   :!expected-scroll-top     (atom nil)
-   :scroll-ch                (chan (sliding-buffer 1))})
+(defn- valid-anchor-el? [id el]
+  (let [id-str    (str id)
+        item-type (when el (.getAttribute el "data-item-type"))]
+    (and (not= item-type "virtual")
+         (not= id-str "read-marker")
+         (not (.startsWith id-str "virtual-"))
+         (not (.startsWith id-str "date-divider-")))))
 
+(defn- parse-layout-top [el]
+  (when el
+    (let [bot (js/parseFloat (or (.getAttribute el "data-layout-bottom") "0"))
+          h   (js/parseFloat (or (.getAttribute el "data-layout-height") "0"))
+          b0  (if (js/isNaN bot) 0.0 bot)
+          h0  (if (js/isNaN h) 0.0 h)]
+      (+ b0 h0))))
 
-(defn start-scroll-machine! [scroll-state]
-  (let [ch (:scroll-ch scroll-state)
-        !at-bottom? (:!at-bottom? scroll-state)
-        !show-jump? (:!show-jump? scroll-state)
-        !last-load  (atom 0)]
-    (go-loop []
-      (when-let [{:keys [ctx at-bottom? should-show-jump?
-                         trigger-older? trigger-newer?]} (<! ch)]
-        (let [{:keys [on-load-older on-load-newer loading-older? has-items? initialized?]} ctx
-              now (js/Date.now)]
-          (when (and has-items? initialized?)
-            (when (not loading-older?)
-              (when (not= @!at-bottom? at-bottom?) (reset! !at-bottom? at-bottom?)))
-            (when (not= @!show-jump? should-show-jump?) (reset! !show-jump? should-show-jump?))
+(defn compute-c-offset [scroll-el item-el]
+  (let [s-rect (.getBoundingClientRect scroll-el)
+        i-rect (.getBoundingClientRect item-el)
+        y-rel  (- (.-top i-rect) (.-top s-rect))
+        st     (.-scrollTop scroll-el)
+        ch     (.-clientHeight scroll-el)]
+    {:c-offset   (+ y-rel st (- ch))
+     :y-rel      y-rel
+     :vis-offset (- ch y-rel)
+     :layout-top (parse-layout-top item-el)}))
 
-            (cond
-              (and trigger-older? (> (- now @!last-load) 500))
-              (do (reset! !last-load now) (when on-load-older (on-load-older)))
+(defn scan-mounted-candidates [scroll-el dom-nodes]
+  (when (and scroll-el dom-nodes)
+    (let [s-rect (.getBoundingClientRect scroll-el)
+          s-top  (.-top s-rect)
+          ch     (.-clientHeight scroll-el)]
+      (when (pos? ch)
+        (let [st      (.-scrollTop scroll-el)
+              entries (es6-iterator-seq (.entries ^js dom-nodes))
+              all     (persistent!
+                       (reduce
+                        (fn [acc [id el]]
+                          (if (and el (.-isConnected el))
+                            (let [r          (.getBoundingClientRect el)
+                                  y-rel      (- (.-top r) s-top)
+                                  h          (.-height r)
+                                  mid        (+ y-rel (* 0.5 h))
+                                  in-vp?     (and (> (+ y-rel h) 4) (< y-rel (- ch 4)))
+                                  valid?     (valid-anchor-el? id el)
+                                  layout-top (parse-layout-top el)]
+                              (conj! acc {:id         id
+                                          :el         el
+                                          :valid?     valid?
+                                          :c-offset   (+ y-rel st (- ch))
+                                          :vis-offset (- ch y-rel)
+                                          :layout-top layout-top
+                                          :in-vp?     in-vp?
+                                          :dist       (js/Math.abs (- mid (* 0.5 ch)))}))
+                            acc))
+                        (transient [])
+                        entries))]
+          (vec (sort-by (fn [c]
+                          [(if (:valid? c) 0 1)
+                           (if (:in-vp? c) 0 1)
+                           (:dist c)])
+                        all)))))))
 
-              (and trigger-newer? (> (- now @!last-load) 500))
-              (do (reset! !last-load now) (when on-load-newer (on-load-newer))))))
-        (recur)))))
+(defn refresh-anchors!
+  ([scroll-el dom-nodes !anchor-state]
+   (when (and scroll-el dom-nodes)
+     (let [scanned (scan-mounted-candidates scroll-el dom-nodes)
+           primary (or (first (filter :valid? scanned))
+                       (first scanned))
+           by-id   (reduce (fn [m c] (assoc m (:id c) c)) {} scanned)]
+       (reset! !anchor-state {:primary    primary
+                              :candidates scanned
+                              :by-id      by-id}))))
+  ([scroll-el dom-nodes !anchor-state _force-rebaseline?]
+   (refresh-anchors! scroll-el dom-nodes !anchor-state)))
 
-(defn get-dist [st _max-s]
-  (js/Math.abs (js/Math.round st)))
-
-(defn apply-scroll-anchoring [el state snapshot]
-  (let [{:keys [!anchor !current-height !current-positioned !current-focus
-                !current-was-loading-fwd !scroll-top !client-height !expected-scroll-top]} state
-        anchor-val   @!anchor
-        total-height @!current-height
-        client-h     @!client-height
-        positioned   @!current-positioned
-        focus-mode?  @!current-focus
-        was-loading? @!current-was-loading-fwd
-        current-st   (if snapshot (:scroll-top snapshot) (.-scrollTop el))
-        max-s        (max 0 (- total-height client-h))]
-
-    (when (and (:id anchor-val) (not= total-height (:total-height anchor-val)))
-      (let [old-anchor-item (some #(when (= (:id %) (:id anchor-val)) %) positioned)]
-        (if old-anchor-item
-          (let [target-dist  (+ (:bottom old-anchor-item) (:offset anchor-val))
-                clamped-dist (max 0 (min max-s target-dist))
-                is-neg       (<= current-st 0)
-                new-st       (if is-neg (- clamped-dist) clamped-dist)]
-
-            (when (> (js/Math.abs (- current-st new-st)) 0.5)
-              (let [sync-dist (get-dist current-st max-s)]
-                (when-not (and (<= sync-dist 5) (not was-loading?) (not focus-mode?))
-                  (reset! !expected-scroll-top new-st)
-                  (set! (.-scrollTop el) new-st)
-                  (reset! !scroll-top new-st)))))
-          (js/console.warn "--> JS ANCHOR LOST..."))))
-
-    (let [final-st         (.-scrollTop el)
-          dist-from-bottom (get-dist final-st max-s)
-          viewport-top     (+ dist-from-bottom client-h)
-          idx              (layout/binary-search-start-index positioned viewport-top)
-          new-anchor       (get positioned idx)]
-      (when new-anchor
-        (reset! !anchor
-                {:id            (:id new-anchor)
-                 :offset        (- dist-from-bottom (:bottom new-anchor))
-                 :anchor-bottom (:bottom new-anchor)
-                 :total-height  total-height})))))
-
-(defn evaluate-scroll-position! [target scroll-state ctx]
-  (let [st       (.-scrollTop target)
-        expected @(:!expected-scroll-top scroll-state)]
-
-    (if (and expected (= (js/Math.round st) (js/Math.round expected)))
+(defn compensate-anchor! [scroll-el dom-nodes !anchor-state !scroll-top at-bottom? focus-mode? jumping?]
+  (when (and scroll-el dom-nodes (not jumping?))
+    (if (and at-bottom? (not focus-mode?))
       (do
-        (reset! (:!expected-scroll-top scroll-state) nil)
-        (reset! (:!scroll-top scroll-state) st))
+        (when (> (js/Math.abs (.-scrollTop scroll-el)) 0.5)
+          (set! (.-scrollTop scroll-el) 0)
+          (when (pos? @!scroll-top)
+            (reset! !scroll-top 0)))
+        (refresh-anchors! scroll-el dom-nodes !anchor-state))
+      (let [candidates (:candidates @!anchor-state)
+            resolve-el (fn [cand]
+                         (let [el (.get ^js dom-nodes (:id cand))]
+                           (when (and el (.-isConnected el))
+                             (assoc cand :el el))))
+            active     (or (some #(when (:valid? %) (resolve-el %)) candidates)
+                           (some resolve-el candidates))]
+        (when active
+          (let [{:keys [c-offset]} (compute-c-offset scroll-el (:el active))
+                delta-c            (- c-offset (:c-offset active))]
+            (when (> (js/Math.abs delta-c) 0.25)
+              (let [new-raw-st (min 0.0 (+ (.-scrollTop scroll-el) delta-c))
+                    new-abs-st (js/Math.abs new-raw-st)]
+                (set! (.-scrollTop scroll-el) new-raw-st)
+                (when (> (js/Math.abs (- new-abs-st @!scroll-top)) 1.0)
+                  (reset! !scroll-top new-abs-st))))))
+        (refresh-anchors! scroll-el dom-nodes !anchor-state)))))
 
-      (let [_                (reset! (:!scroll-top scroll-state) st)
-            {:keys [!dist-bottom !anchor !current-height !current-positioned scroll-ch !client-height]} scroll-state
-            ch               @!client-height
-            th               @!current-height
-            max-scroll       (max 0 (- th ch))
-            dist-from-bottom (get-dist st max-scroll)
-            dist-from-top    (max 0 (- max-scroll dist-from-bottom))
-            at-bottom?       (<= dist-from-bottom 30)
-            should-show-jump? (> dist-from-bottom 600)
-            {:keys [initialized?]} ctx]
+(defn center-target-element! [scroll-el dom-nodes target-id !anchor-state !scroll-top !at-bottom?]
+  (when (and scroll-el dom-nodes target-id)
+    (when-let [el (or (.get ^js dom-nodes target-id)
+                      (.get ^js dom-nodes (str target-id)))]
+      (when (.-isConnected el)
+        (let [s-rect     (.getBoundingClientRect scroll-el)
+              i-rect     (.getBoundingClientRect el)
+              ch         (.-clientHeight scroll-el)
+              y-rel      (- (.-top i-rect) (.-top s-rect))
+              item-h     (.-height i-rect)
+              target-y   (* 0.5 (- ch item-h))
+              delta-y    (- y-rel target-y)
+              new-raw-st (+ (.-scrollTop scroll-el) delta-y)
+              clamped-st (min 0.0 new-raw-st)
+              abs-st     (js/Math.abs clamped-st)]
+          (set! (.-scrollTop scroll-el) clamped-st)
+          (reset! !scroll-top abs-st)
+          (reset! !at-bottom? (<= abs-st 2.0))
+          (refresh-anchors! scroll-el dom-nodes !anchor-state)
+          true)))))
 
-        (when (not= @!dist-bottom dist-from-bottom)
-          (reset! !dist-bottom dist-from-bottom))
-
-        (when (and initialized? (pos? th))
-          (let [positioned   @!current-positioned
-                viewport-top (+ dist-from-bottom ch)
-                idx          (layout/binary-search-start-index positioned viewport-top)
-                new-anchor   (get positioned idx)]
-            (when new-anchor
-              (reset! !anchor
-                      {:id            (:id new-anchor)
-                       :offset        (- dist-from-bottom (:bottom new-anchor))
-                       :anchor-bottom (:bottom new-anchor)
-                       :total-height  th}))))
-
-        (let [{:keys [loading-older? older-dead? chunking? focus-mode? loading-newer?]} ctx
-              threshold       (max 600 (* ch 2))
-              trigger-older?  (and (<= dist-from-top threshold) (not loading-older?) (not older-dead?) (not chunking?))
-              trigger-newer?  (and focus-mode? (<= dist-from-bottom threshold) (not loading-newer?) (not chunking?))
-              bottom-changed? (not= @(:!at-bottom? scroll-state) at-bottom?)
-              jump-changed?   (not= @(:!show-jump? scroll-state) should-show-jump?)]
-          (when (or trigger-older? trigger-newer? bottom-changed? jump-changed?)
-            (put! scroll-ch {:ctx ctx
-                             :dist-from-top dist-from-top
-                             :dist-from-bottom dist-from-bottom
-                             :at-bottom? at-bottom?
-                             :should-show-jump? should-show-jump?
-                             :trigger-older? trigger-older?
-                             :trigger-newer? trigger-newer?})))))))
-
-
-
+(defn check-pagination!
+  ([scroll-el props]
+   (check-pagination! scroll-el props nil false nil))
+  ([scroll-el props !pagination-state jumping? centered-jump]
+   (let [items         (:items props [])
+         cnt           (count items)
+         raw-jump-id   (:jump-target-id props)
+         jump-id       (if (map? raw-jump-id)
+                         (or (:event-id raw-jump-id) (:id raw-jump-id))
+                         raw-jump-id)
+         pending-jump? (and (some? jump-id) (not= jump-id centered-jump))]
+     (when (and scroll-el (pos? cnt) (not jumping?) (not pending-jump?))
+       (let [st            (js/Math.abs (.-scrollTop scroll-el))
+             ch            (.-clientHeight scroll-el)
+             sh            (.-scrollHeight scroll-el)
+             max-scroll    (max 0 (- sh ch))
+             near-top?     (and (pos? sh) (>= (+ st 350) max-scroll))
+             near-bottom?  (and (pos? sh) (<= st 350))
+             edge-sig      [cnt (:id (first items)) (:id (last items))]
+             now           (js/Date.now)
+             p-state       (when !pagination-state @!pagination-state)
+             _             (when (and !pagination-state p-state)
+                             (when (and (not near-top?) (some? (:older-sig p-state)))
+                               (swap! !pagination-state assoc :older-sig nil))
+                             (when (and (not near-bottom?) (some? (:newer-sig p-state)))
+                               (swap! !pagination-state assoc :newer-sig nil)))
+             p-state       (when !pagination-state @!pagination-state)
+             older-fresh?  (or (nil? p-state)
+                               (and (not= edge-sig (:older-sig p-state))
+                                    (> (- now (:older-ts p-state 0)) 50))
+                               (> (- now (:older-ts p-state 0)) 1000))
+             newer-fresh?  (or (nil? p-state)
+                               (and (not= edge-sig (:newer-sig p-state))
+                                    (> (- now (:newer-ts p-state 0)) 50)))
+             can-load-old? (and older-fresh?
+                                (not (:loading-older? props))
+                                (not (:older-dead? props))
+                                (fn? (:on-load-older props)))
+             can-load-new? (and newer-fresh?
+                                (:focus-mode? props)
+                                (not (:loading-newer? props))
+                                (not (:newer-dead? props))
+                                (fn? (:on-load-newer props)))]
+         (when (and near-top? can-load-old?)
+           (when !pagination-state
+             (swap! !pagination-state assoc :older-sig edge-sig :older-ts now))
+           ((:on-load-older props)))
+         (when (and near-bottom? can-load-new?)
+           (when !pagination-state
+             (swap! !pagination-state assoc :newer-sig edge-sig :newer-ts now))
+           ((:on-load-newer props))))))))
