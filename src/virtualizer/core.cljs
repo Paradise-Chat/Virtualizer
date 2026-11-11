@@ -1,52 +1,77 @@
-(ns virtualizer.core
-  (:require [reagent.core :as r]
-            ["react" :as react]
-            [cljs.core.async :as async :refer [put! close! chan sliding-buffer <! timeout go-loop]]
-            [virtualizer.metrics :as metrics]
+(ns ^:virtualizer/skip virtualizer.core
+  (:require ["react" :as react]
+            [reagent.core :as r]
             [virtualizer.layout :as layout]
+            [virtualizer.metrics :as metrics]
             [virtualizer.scroll :as scroll]))
 
-(defonce !last-visible-ids (atom []))
-(defonce !is-scrolling? (atom false))
-(defonce !scroll-timer (atom nil))
+(defn- normalize-jump-id [raw-id]
+  (if (map? raw-id)
+    (or (:event-id raw-id) (:id raw-id))
+    raw-id))
 
 (defn VirtualItemWrapper [^js props]
   (let [id              (.-id props)
         item            (.-item props)
+        item-type       (.-itemType props)
         layout-height   (.-layoutHeight props)
+        calc-height     (.-calcHeight props)
+        layout-width    (.-layoutWidth props)
+        ast-version     (.-astVersion props)
         jump-target-id  (.-jumpTargetId props)
         render-item     (.-renderItem props)
         item-resize-obs (.-itemResizeObs props)
+        dom-nodes       (.-domNodes props)
         el-ref          (react/useRef nil)]
 
     (react/useLayoutEffect
      (fn []
        (let [el (.-current el-ref)]
-         (when el (metrics/observe! item-resize-obs el))
-         (fn [] (when el (metrics/unobserve! item-resize-obs el)))))
-     #js [id item-resize-obs])
+         (when el
+           (when dom-nodes (.set ^js dom-nodes id el))
+           (metrics/observe! item-resize-obs el))
+         (fn []
+           (when dom-nodes (.delete ^js dom-nodes id))
+           (when el (metrics/unobserve! item-resize-obs el)))))
+     #js [id item-resize-obs dom-nodes])
+
+    (react/useLayoutEffect
+     (fn []
+       (let [el       (.-current el-ref)
+             check-fn (when item-resize-obs (:check-element-fn! item-resize-obs))]
+         (when (and el check-fn)
+           (check-fn el)))
+       js/undefined)
+     #js [id layout-height calc-height layout-width ast-version item-resize-obs])
 
     (react/createElement "div"
-                         #js {"data-item-id" id
+                         #js {"data-item-id"       id
+                              "data-item-type"     (str (or item-type ""))
                               "data-layout-height" layout-height
-                              "ref" el-ref
-                              "className" (if (= id jump-target-id) "is-jump-target" "")
-                              "style" #js {"width" "100%"
-                                           "flexShrink" 0
-                         ;;                  "height" (str layout-height "px")
-                         ;;                  "overflow" "hidden"
-
-                                           }}
-                         (render-item item))
-    ))
+                              "data-calc-height"   calc-height
+                              "data-layout-width"  layout-width
+                              "data-ast-version"   (str (or ast-version ""))
+                              "ref"                el-ref
+                              "className"          (if (= id jump-target-id) "is-jump-target" "")
+                              "style"              #js {"width"      "100%"
+                                                        "flexShrink" 0}}
+                         (render-item item))))
 
 (def MemoVirtualItemWrapper
   (react/memo VirtualItemWrapper
               (fn [^js prev ^js next]
-                (and (identical? (.-item prev) (.-item next))
-                     (= (.-layoutHeight prev) (.-layoutHeight next))))))
-
-
+                (let [p-item        (.-item prev)
+                      n-item        (.-item next)
+                      same-content? (if (some? (:worker-data n-item))
+                                      (identical? (:worker-data p-item) (:worker-data n-item))
+                                      (identical? p-item n-item))]
+                  (and same-content?
+                       (= (.-astVersion prev) (.-astVersion next))
+                       (= (.-layoutHeight prev) (.-layoutHeight next))
+                       (= (.-calcHeight prev) (.-calcHeight next))
+                       (= (.-layoutWidth prev) (.-layoutWidth next))
+                       (= (.-jumpTargetId prev) (.-jumpTargetId next))
+                       (= (:unread? p-item) (:unread? n-item)))))))
 
 (defn VirtualItemsRenderer [^js props]
   (let [visible-window  (.-visibleWindow props)
@@ -55,340 +80,298 @@
         jump-target-id  (.-jumpTargetId props)
         render-item     (.-renderItem props)
         item-resize-obs (.-itemResizeObs props)
+        dom-nodes       (.-domNodes props)
+        on-layout-pass  (.-onLayoutPass props)
         first-vis       (first visible-window)
         last-vis        (last visible-window)
-        bottom-gap      (if first-vis (:bottom first-vis) total-height)
-        top-gap         (if last-vis (max 0 (- total-height (+ (:bottom last-vis) (:height last-vis)))) 0)
+        bottom-gap      (if first-vis (:bottom first-vis 0) total-height)
+        top-gap         (if last-vis (max 0 (- total-height (+ (:bottom last-vis 0) (:height last-vis 0)))) 0)
         children        #js []]
 
-    (.push children (react/createElement "div" #js {"key" "bottom-gap" "style" #js {"height" (str bottom-gap "px") "flexShrink" 0 "width" "100%"}}))
+    (react/useLayoutEffect
+     (fn []
+       (when on-layout-pass
+         (on-layout-pass))
+       js/undefined))
 
-    (doseq [{:keys [id height] :as layout-item} visible-window]
-      (let [real-item (or (get items-map id) layout-item)]
-        (.push children (react/createElement MemoVirtualItemWrapper
-                                             #js {"key" (str id)
-                                                  "id" id
-                                                  "item" real-item
-                                                  "layoutHeight" height
-                                                  "jumpTargetId" jump-target-id
-                                                  "renderItem" render-item
-                                                  "itemResizeObs" item-resize-obs}))))
+    (.push children
+           (react/createElement "div"
+                                #js {"key"   "bottom-gap"
+                                     "style" #js {"height"         (str bottom-gap "px")
+                                                  "overflowAnchor" "none"
+                                                  "flexShrink"     0
+                                                  "width"          "100%"}}))
 
-    (.push children (react/createElement "div" #js {"key" "top-gap" "style" #js {"height" (str top-gap "px") "overflowAnchor" "none" "flexShrink" 0 "width" "100%"}}))
+    (doseq [{:keys [id height calc-height layout-width ast-version] :as layout-item} visible-window]
+      (let [real-item (or (get items-map id) layout-item)
+            item-type (when-let [t (:type real-item)]
+                        (cond
+                          (string? t)  t
+                          (keyword? t) (name t)
+                          (object? t)  (.-name t)
+                          :else        (str t)))]
+        (.push children
+               (react/createElement MemoVirtualItemWrapper
+                                    #js {"key"           (str id)
+                                         "id"            id
+                                         "item"          real-item
+                                         "itemType"      item-type
+                                         "layoutHeight"  height
+                                         "calcHeight"    (or calc-height (:calc-height real-item) height)
+                                         "layoutWidth"   (or layout-width (:layout-width real-item) 0)
+                                         "astVersion"    (or ast-version (:ast-version real-item))
+                                         "jumpTargetId"  jump-target-id
+                                         "renderItem"    render-item
+                                         "itemResizeObs" item-resize-obs
+                                         "domNodes"      dom-nodes}))))
+
+    (.push children
+           (react/createElement "div"
+                                #js {"key"   "top-gap"
+                                     "style" #js {"height"         (str top-gap "px")
+                                                  "overflowAnchor" "none"
+                                                  "flexShrink"     0
+                                                  "width"          "100%"}}))
 
     (react/createElement react/Fragment nil children)))
 
-(def MemoVirtualItemsRenderer
-  (react/memo VirtualItemsRenderer
-              (fn [^js prev ^js next]
-                (and (= (.-totalHeight prev) (.-totalHeight next))
-                     (= (.-jumpTargetId prev) (.-jumpTargetId next))
-                     (identical? (.-visibleWindow prev) (.-visibleWindow next))
-                     (identical? (.-itemsMap prev) (.-itemsMap next))))))
-
 (defn virtualized-list [initial-props]
-  (let [!scroll-ref          (atom nil)
-        !container-width     (r/atom 400)
-        !measured            (r/atom {})
-        !latest-items        (atom (:items-map initial-props {}))
-        !theme-metrics       (r/atom (:default-theme-metrics initial-props {}))
-        !last-context        (atom nil)
-        scroll-state         (scroll/create-scroll-state)
-        !next-layout         (atom nil)
-        !last-item-count     (atom 0)
-        !last-first-id       (atom nil)
-        !deferred-front      (atom 0)
-        !chunk-tick          (r/atom 0)
-        chunk-ch             (chan (sliding-buffer 1))
-        !quantized-dist      (r/atom 0)
-
-        metrics-obs          (when (:extract-metrics-fn initial-props)
-                               (metrics/create-theme-observer !theme-metrics (:extract-metrics-fn initial-props)))
-
-        item-resize-obs      (metrics/create-item-observer !latest-items !measured)
-        container-obs        (metrics/create-container-observer !container-width (:!client-height scroll-state))
-
-         container-ref-fn
-         (fn [el]
-                               (let [old-el @!scroll-ref]
-                                 (when (not= old-el el)
-                                   (when old-el (metrics/unobserve! container-obs old-el))
-                                   (reset! !scroll-ref el)
-                                   (when el
-                                     (reset! (:!client-height scroll-state) (.-clientHeight el))
-                                     (reset! (:!scroll-top scroll-state) (.-scrollTop el))
-                                     (metrics/observe! container-obs el)))))]
-
+  (let [!scroll-el        (atom nil)
+        !dom-nodes        (js/Map.)
+        !anchor-state     (atom {:primary nil :candidates [] :by-id {}})
+        !pagination-state (atom {:older-sig nil :older-ts 0 :newer-sig nil :newer-ts 0})
+        !scroll-top       (r/atom 0)
+        !at-bottom?       (r/atom true)
+        !jumping?         (atom false)
+        !centered-jump    (atom nil)
+        !scroll-timer     (atom nil)
+        !latest-props     (atom initial-props)
+        !latest-items     (atom (:items initial-props []))
+        !measured         (r/atom {})
+        !container-width  (r/atom 800)
+        !client-height    (r/atom 600)
+        !theme-metrics    (r/atom (or (:default-theme-metrics initial-props)
+                                      {:font "400 15.2px Inter, sans-serif" :line-height 22.8}))
+        !last-context     (atom {:width nil :theme nil :measured nil})
+        !last-vis-ids     (atom nil)
+        compensate-now!   (fn []
+                            (when-let [el @!scroll-el]
+                              (let [props   @!latest-props
+                                    jump-id (normalize-jump-id (:jump-target-id props))]
+                                (when (nil? jump-id)
+                                  (reset! !centered-jump nil))
+                                (if (and jump-id (not= jump-id @!centered-jump))
+                                  (when (scroll/center-target-element! el !dom-nodes jump-id !anchor-state !scroll-top !at-bottom?)
+                                    (reset! !centered-jump jump-id))
+                                  (scroll/compensate-anchor! el
+                                                             !dom-nodes
+                                                             !anchor-state
+                                                             !scroll-top
+                                                             @!at-bottom?
+                                                             (:focus-mode? props)
+                                                             @!jumping?)))))
+        item-resize-obs   (metrics/create-item-observer !latest-items !measured compensate-now!)
+        theme-obs         (metrics/create-theme-observer !theme-metrics (:extract-metrics-fn initial-props))
+        container-obs     (metrics/create-container-observer !container-width !client-height)
+        ruler-ref-fn      (fn [el] (when el (metrics/observe! theme-obs el)))
+        container-ref-fn  (fn [el]
+                            (when el
+                              (reset! !scroll-el el)
+                              (let [cw (.-clientWidth el)
+                                    ch (.-clientHeight el)]
+                                (when (pos? cw) (reset! !container-width cw))
+                                (when (pos? ch) (reset! !client-height ch)))
+                              (metrics/observe! container-obs el)))
+        do-jump-bottom!   (fn []
+                            (let [props          @!latest-props
+                                  return-live-fn (or (:on-return-to-live props) (:on-jump-live props))]
+                              (reset! !pagination-state {:older-sig nil :older-ts 0 :newer-sig nil :newer-ts 0})
+                              (if (and (:focus-mode? props) return-live-fn)
+                                (do
+                                  (reset! !jumping? true)
+                                  (reset! !centered-jump nil)
+                                  (return-live-fn)
+                                  (js/requestAnimationFrame #(reset! !jumping? false)))
+                                (when-let [el @!scroll-el]
+                                  (reset! !jumping? true)
+                                  (set! (.-scrollTop el) 0)
+                                  (reset! !scroll-top 0)
+                                  (reset! !at-bottom? true)
+                                  (scroll/refresh-anchors! el !dom-nodes !anchor-state true)
+                                  (js/requestAnimationFrame #(reset! !jumping? false))))))
+        sync-context!     (fn [props]
+                            (when-let [on-change (:on-layout-context-change props)]
+                              (let [items         (:items props [])
+                                    items-map     (or (:items-map props)
+                                                      (reduce (fn [acc it] (assoc acc (:id it) it)) {} items))
+                                    w             @!container-width
+                                    t             @!theme-metrics
+                                    ctx           @!last-context
+                                    dims-changed? (or (not= w (:width ctx))
+                                                      (not= t (:theme ctx)))
+                                    _             (if dims-changed?
+                                                    (do
+                                                      (when-let [clear-fn (:clear-pending! item-resize-obs)]
+                                                        (clear-fn))
+                                                      (when (seq @!measured)
+                                                        (reset! !measured {})))
+                                                    (let [raw-m    @!measured
+                                                          pruned-m (metrics/prune-stale-measurements raw-m items-map)]
+                                                      (when (not= raw-m pruned-m)
+                                                        (reset! !measured pruned-m))))
+                                    m             (metrics/export-heights @!measured)]
+                                (when (or dims-changed?
+                                          (not= m (:measured ctx)))
+                                  (reset! !last-context {:width w :theme t :measured m})
+                                  (on-change w t m)))))]
     (r/create-class
-     {:component-did-mount
+     {:display-name "VirtualizedList"
+
+      :component-did-mount
       (fn [this]
-        (let [props (r/props this)
-              items (:items props)]
-          (reset! !latest-items (:items-map props))
-          (reset! !last-item-count (count items))
-          (when-let [first-id (if (seq items) (:id (first items)) nil)]
-            (reset! !last-first-id first-id))
-          (when-let [on-change (:on-layout-context-change props)]
-            (let [w @!container-width
-                  t @!theme-metrics
-                  m @!measured]
-              (reset! !last-context {:width w :theme t :measured m})
-              (on-change w t m))))
-
-        (scroll/start-scroll-machine! scroll-state)
-        (go-loop []
-          (when-let [_ (<! chunk-ch)]
-            (<! (timeout 16))
-            (let [current-df @!deferred-front]
-              (when (pos? current-df)
-                (js/requestAnimationFrame
-                 (fn []
-                   (swap! !deferred-front #(max 0 (- % 2)))
-                   (swap! !chunk-tick inc)))))
-            (recur))))
-
-      :get-snapshot-before-update
-      (fn [this old-argv old-state]
-        (when-let [el @!scroll-ref]
-          {:scroll-top (.-scrollTop el)}))
+        (let [props (r/props this)]
+          (reset! !latest-props props)
+          (sync-context! props)))
 
       :component-did-update
-      (fn [this old-argv old-state snapshot]
-        (let [props         (r/props this)
-              items         (:items props)
-              current-count (count items)
-              last-count    @!last-item-count
-              first-id      (if (seq items) (:id (first items)) nil)
-              old-first     @!last-first-id
-
-              front-added?  (and (> current-count 0) (> last-count 0)
-                                 (> current-count last-count) old-first (not= first-id old-first))
-              diff          (if front-added? (- current-count last-count) 0)]
-          (when-let [on-change (:on-layout-context-change props)]
-            (let [w @!container-width
-                  t @!theme-metrics
-                  m @!measured
-                  ctx @!last-context]
-              (when (or (not= w (:width ctx))
-                        (not= t (:theme ctx))
-                        (not= m (:measured ctx)))
-                (reset! !last-context {:width w :theme t :measured m})
-                (on-change w t m))))
-
-          (when front-added?
-            (swap! !deferred-front + diff)
-            (swap! !chunk-tick inc))
-
-          (reset! !latest-items (:items-map props))
-          (reset! !last-item-count current-count)
-          (when first-id
-            (reset! !last-first-id first-id))
-
-          (when-let [layout @!next-layout]
-            (reset! (:!current-height scroll-state) (:th layout))
-            (reset! (:!current-positioned scroll-state) (:positioned layout))
-            (reset! (:!current-focus scroll-state) (:focus-mode layout))
-            (reset! (:!current-was-loading-fwd scroll-state) (:was-loading layout))
-            (reset! (:!prev-loading-fwd scroll-state) (:loading-newer layout))
-
-            (when (:chunking? layout)
-              (put! chunk-ch true))
-
-            (js/console.log (str "[DEBUG: Layout Update] Next Layout processed."
-                                 " | Total Height: " (:th layout)
-                                 " | Anchor Valid? " (some? @(:!anchor scroll-state))))
-
-            (reset! !next-layout nil))
-
-          (when-let [el @!scroll-ref]
-            (let [positioned   @(:!current-positioned scroll-state)
-                  cnt          (count positioned)
-                  initialized? @(:!initialized? scroll-state)]
-              (if (and (pos? cnt) (not initialized?))
-                (let [jump-target-id (:jump-target-id props)
-                      target-item    (if jump-target-id
-                                       (some #(when (= (:id %) jump-target-id) %) positioned)
-                                       nil)
-                      st             (if target-item (- (:bottom target-item)) 0)]
-                  (set! (.-scrollTop el) st)
-                  (reset! (:!scroll-top scroll-state) st)
-
-                  (let [anchor-item (or target-item (first positioned))]
-                    (when anchor-item
-                      (reset! (:!anchor scroll-state)
-                              {:id             (:id anchor-item)
-                               :offset         0
-                               :anchor-bottom  (:bottom anchor-item)
-                               :total-height   @(:!current-height scroll-state)})))
-
-                  (reset! (:!initialized? scroll-state) true)
-                  (reset! (:!at-bottom? scroll-state) (not jump-target-id)))
-
-                (scroll/apply-scroll-anchoring el scroll-state snapshot))
-
-
-
-))))
+      (fn [this _old-argv]
+        (let [props (r/props this)]
+          (reset! !latest-props props)
+          (sync-context! props)
+          (when-let [el @!scroll-el]
+            (scroll/check-pagination! el
+                                      props
+                                      !pagination-state
+                                      @!jumping?
+                                      @!centered-jump))))
 
       :component-will-unmount
-      (fn [this]
-        (metrics/disconnect-all! container-obs)
+      (fn [_]
+        (when-let [t @!scroll-timer] (js/clearTimeout t))
         (metrics/disconnect-all! item-resize-obs)
-        (when metrics-obs (metrics/disconnect-all! metrics-obs))
-        (when-let [ch (:scroll-ch scroll-state)]
-          (close! ch))
-        (close! chunk-ch))
+        (metrics/disconnect-all! theme-obs)
+        (metrics/disconnect-all! container-obs))
 
       :reagent-render
-      (fn [{:keys [items items-map loading-older? loading-newer?
-                   older-dead? jump-target-id focus-mode?
-                   on-load-older on-load-newer on-jump-live
-                   render-item render-measuring-sticks render-empty-state
-                   render-jump-button render-loading-overlay
-                   on-layout-context-change
-                   on-viewport-change
-                   on-scroll-state-change
-                   wrapper-class scroll-container-class]
-            :or {wrapper-class          "virtual-list-wrapper"
-                 scroll-container-class "virtual-list-scroll-container"}}]
+      (fn [props]
+        (reset! !latest-props props)
+        (let [items                  (:items props [])
+              _                      (reset! !latest-items items)
+              items-map              (or (:items-map props)
+                                         (reduce (fn [acc it] (assoc acc (:id it) it)) {} items))
+              _measured              @!measured
+              _width                 @!container-width
+              _theme                 @!theme-metrics
+              client-h               @!client-height
+              st                     @!scroll-top
+              live-st                (if-let [el @!scroll-el]
+                                       (js/Math.abs (.-scrollTop el))
+                                       st)
+              at-bottom?             @!at-bottom?
+              focus-mode?            (boolean (:focus-mode? props))
+              stick-to-bottom?       (and at-bottom? (not focus-mode?))
+              jump-target-id         (normalize-jump-id (:jump-target-id props))
+              pending-jump-item      (when (and jump-target-id (not= jump-target-id @!centered-jump))
+                                       (get items-map jump-target-id))
+              total-height           (layout/total-height items)
+              primary-anchor         (:primary @!anchor-state)
+              anchor-item            (cond
+                                       pending-jump-item
+                                       pending-jump-item
 
-        @!chunk-tick
-        @!measured
+                                       (and primary-anchor
+                                            (:valid? primary-anchor true)
+                                            (not stick-to-bottom?))
+                                       (get items-map (:id primary-anchor))
 
-        (let [current-count  (count items)
-              last-count     @!last-item-count
-              first-id       (if (seq items) (:id (first items)) nil)
-              old-first      @!last-first-id]
+                                       :else nil)
+              anchor-vis-offset      (if pending-jump-item
+                                       (* 0.5 (+ client-h (:height pending-jump-item 0)))
+                                       (:vis-offset primary-anchor))
+              anchor-c-offset        (when (and (not pending-jump-item) anchor-item)
+                                       (:c-offset primary-anchor))
+              visible-window         (layout/get-visible-window items
+                                                                live-st
+                                                                client-h
+                                                                layout/default-overscan
+                                                                anchor-item
+                                                                anchor-vis-offset
+                                                                anchor-c-offset)
+              vis-ids                (mapv :id visible-window)
+              _                      (when (and (:on-viewport-change props)
+                                                (not= vis-ids @!last-vis-ids))
+                                       (reset! !last-vis-ids vis-ids)
+                                       ((:on-viewport-change props) vis-ids))
+              wrapper-class          (:wrapper-class props "timeline-wrapper")
+              scroll-container-class (:scroll-container-class props "timeline-messages")
+              render-item            (:render-item props)
+              render-sticks          (:render-measuring-sticks props)
+              render-jump-btn        (:render-jump-button props)
+              render-empty           (or (:render-empty props) (:render-empty-state props))
+              render-loading         (:render-loading-overlay props)]
+          [:div {:class wrapper-class
+                 :style {:flex           1
+                         :display        "flex"
+                         :flex-direction "column"
+                         :position       "relative"
+                         :min-width      0
+                         :min-height     0}}
+           (when render-sticks
+             (render-sticks ruler-ref-fn))
 
-          (let [front-added?   (and (> current-count 0) (> last-count 0) (> current-count last-count) old-first (not= first-id old-first))
-                diff           (if front-added? (- current-count last-count) 0)
-                effective-df   (min (+ @!deferred-front diff) current-count)
-                chunking?      (pos? effective-df)
+           (when (and (or (:loading-older? props) (:loading-newer? props)) render-loading)
+             (render-loading))
 
-                items-to-process (if chunking?
-                                   (if (vector? items)
-                                     (subvec items effective-df)
-                                     (drop effective-df items))
-                                   items)
-
-                positioned     (vec (rseq (vec items-to-process)))
-                total-height   (if (seq positioned) (+ (:bottom (last positioned)) (:height (last positioned))) 0)
-                cnt            (count positioned)
-
-                dist-bottom    @!quantized-dist
-                vh             @(:!client-height scroll-state)
-                overscan       (max 800 (* vh 1.5))
-
-                w-start        (- dist-bottom overscan)
-                w-end          (+ dist-bottom vh overscan)
-
-                start-idx      (layout/binary-search-start-index positioned w-start)
-                safe-start     (min cnt start-idx)
-
-                visible-window (->> (subvec positioned safe-start)
-                                    (take-while #(<= (:bottom %) w-end)))
-
-                vis-ids        (mapv :id visible-window)
-                _              (when (not= @!last-visible-ids vis-ids)
-                                 (reset! !last-visible-ids vis-ids)
-                                 (when on-viewport-change (on-viewport-change vis-ids)))
-
-                do-jump!       (fn []
-                                 (reset! (:!at-bottom? scroll-state) true)
-                                 (if focus-mode?
+           [:div {:class     (str scroll-container-class (when jump-target-id " jumping-animation"))
+                  :ref       container-ref-fn
+                  :style     {:display         "flex"
+                              :flex-direction  "column-reverse"
+                              :flex            1
+                              :overflow-anchor "none"
+                              :overflow-y      "auto"
+                              :min-height      0}
+                  :on-scroll (fn [e]
+                               (let [el          (.-currentTarget e)
+                                     raw-st      (js/Math.abs (.-scrollTop el))
+                                     now-bot?    (<= raw-st 2.0)
+                                     prev-st     @!scroll-top
+                                     bot-change? (not= now-bot? @!at-bottom?)
+                                     st-change?  (> (js/Math.abs (- raw-st prev-st)) 8.0)]
+                                 (when bot-change?
+                                   (reset! !at-bottom? now-bot?))
+                                 (if (or st-change? bot-change?)
                                    (do
-                                     (reset! (:!initialized? scroll-state) false)
-                                     (when on-jump-live (on-jump-live)))
-                                   (when-let [el @!scroll-ref]
-                                     (set! (.-scrollTop el) 0)
-                                     (reset! (:!scroll-top scroll-state) 0)
-
-                                     (let [positioned @(:!current-positioned scroll-state)
-                                           th         @(:!current-height scroll-state)
-                                           newest     (first positioned)]
-                                       (when newest
-                                         (reset! (:!anchor scroll-state)
-                                                 {:id             (:id newest)
-                                                  :offset         0
-                                                  :anchor-bottom  (:bottom newest)
-                                                  :total-height   th}))))))]
-
-            (reset! !next-layout
-                    {:th             total-height
-                     :positioned     positioned
-                     :focus-mode     focus-mode?
-                     :was-loading    @(:!prev-loading-fwd scroll-state)
-                     :loading-newer  loading-newer?
-                     :chunking?      chunking?})
-
-            [:div {:class wrapper-class :style {:min-height "0" :display "flex" :flex-direction "column"}}
-             (when render-measuring-sticks
-               (render-measuring-sticks (fn [el] (when (and el metrics-obs) (metrics/observe! metrics-obs el)))))
-
-             [:div {:class (str scroll-container-class (when jump-target-id " jumping-animation"))
-                    :ref container-ref-fn
-                    :style {:overflow-anchor "none" :overflow-y "auto" :min-height "0"}
-                    :on-scroll (fn [e]
-                                 (let [el               (.-currentTarget e)
-                                       st               (.-scrollTop el)
-                                       ch               (.-clientHeight el)
-                                       synced-th        @(:!current-height scroll-state)
-                                       max-scroll       (max 0 (- synced-th ch))
-                                       dist-from-bottom (scroll/get-dist st max-scroll)
-                                       dist-from-top    (max 0 (- max-scroll dist-from-bottom))
-                                       q-step           (max 200 (quot ch 2))
-                                       q-dist           (if dist-from-bottom (- dist-from-bottom (mod dist-from-bottom q-step)) 0)]
-
-                                   (when-let [timer @!scroll-timer]
-                                     (js/clearTimeout timer))
-
-                                   (when-not @!is-scrolling?
-                                     (reset! !is-scrolling? true)
-                                     (when el (.add (.-classList el) "is-scrolling"))
-                                     (when on-scroll-state-change
-                                       (on-scroll-state-change true)))
-
+                                     (reset! !scroll-top raw-st)
+                                     (r/flush)
+                                     (scroll/refresh-anchors! el !dom-nodes !anchor-state))
+                                   (scroll/refresh-anchors! el !dom-nodes !anchor-state))
+                                 (scroll/check-pagination! el
+                                                           @!latest-props
+                                                           !pagination-state
+                                                           @!jumping?
+                                                           @!centered-jump)
+                                 (when-let [on-scroll-state (:on-scroll-state-change @!latest-props)]
+                                   (when-not @!scroll-timer
+                                     (on-scroll-state true))
+                                   (when-let [t @!scroll-timer]
+                                     (js/clearTimeout t))
                                    (reset! !scroll-timer
                                            (js/setTimeout
-                                            #(do
-                                               (reset! !is-scrolling? false)
-                                               (when-let [scroll-el @!scroll-ref]
-                                                 (.remove (.-classList scroll-el) "is-scrolling"))
-                                               (when on-scroll-state-change
-                                                 (on-scroll-state-change false)))
-                                            150))
+                                            (fn []
+                                              (reset! !scroll-timer nil)
+                                              (on-scroll-state false))
+                                            150)))))}
+            (if (and (empty? items) render-empty)
+              (render-empty)
+              (react/createElement VirtualItemsRenderer
+                                   #js {"visibleWindow" visible-window
+                                        "itemsMap"      items-map
+                                        "totalHeight"   total-height
+                                        "jumpTargetId"  jump-target-id
+                                        "renderItem"    render-item
+                                        "itemResizeObs" item-resize-obs
+                                        "domNodes"      !dom-nodes
+                                        "onLayoutPass"  compensate-now!}))]
 
-                                   (when (not= @!quantized-dist q-dist)
-                                     (reset! !quantized-dist q-dist))
-
-                                   (scroll/evaluate-scroll-position!
-                                    el scroll-state
-                                    {:on-load-older    on-load-older
-                                     :on-load-newer    on-load-newer
-                                     :loading-older?   loading-older?
-                                     :older-dead?      older-dead?
-                                     :focus-mode?      focus-mode?
-                                     :loading-newer?   loading-newer?
-                                     :has-items?       (pos? cnt)
-                                     :chunking?        chunking?
-                                     :initialized?     @(:!initialized? scroll-state)})))}
-
-              (when (or loading-older? chunking?)
-                [:div {:style {:position "absolute" :top "10px" :left 0 :right 0 :z-index 10 :display "flex" :justify-content "center" :pointer-events "none"}}
-                 (if render-loading-overlay (render-loading-overlay) "Loading...")])
-
-              (if (zero? cnt)
-                (when render-empty-state (render-empty-state))
-                (react/createElement MemoVirtualItemsRenderer
-                                     #js {"visibleWindow" visible-window
-                                          "itemsMap" items-map
-                                          "totalHeight" total-height
-                                          "renderItem" render-item
-                                          "itemResizeObs" item-resize-obs}))
-
-              (when (and focus-mode? loading-newer?)
-                [:div {:style {:position "absolute" :bottom "10px" :left 0 :right 0 :z-index 10 :display "flex" :justify-content "center" :pointer-events "none"}}
-                 (if render-loading-overlay (render-loading-overlay) "Loading...")])]
-
-             (when (and render-jump-button (or @(:!show-jump? scroll-state) (not @(:!at-bottom? scroll-state))))
-               (render-jump-button do-jump! focus-mode?))])))})))
+           (when (and (or (not at-bottom?) focus-mode?) render-jump-btn)
+             (render-jump-btn do-jump-bottom! focus-mode?))]))})))
