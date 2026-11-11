@@ -1,4 +1,4 @@
-{:deps true
+{:deps {:aliases [:harness]}
 
  :dev-http {8085 "resources/public"}
 
