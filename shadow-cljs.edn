@@ -1,0 +1,26 @@
+{:deps true
+
+ :dev-http {8085 "resources/public"}
+
+ :builds
+ {:harness
+  {:target      :browser
+   :output-dir  "resources/public/js/compiled"
+   :asset-path  "/js/compiled"
+   :build-hooks [(virtualizer.lifter/hook
+                  {:src-dir "src"
+                   :out-dir "src-gen"})]
+   :modules
+   {:shared
+    {:entries [virtualizer.registry
+               virtualizer.protocol
+               virtualizer.harness.spec]}
+
+    :main
+    {:init-fn    virtualizer.harness.main/init!
+     :depends-on #{:shared}}
+
+    :worker
+    {:init-fn    virtualizer.harness.worker/init!
+     :depends-on #{:shared}
+     :web-worker true}}}}}
