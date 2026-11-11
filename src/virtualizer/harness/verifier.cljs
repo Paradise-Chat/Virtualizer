@@ -1,0 +1,315 @@
+(ns ^:virtualizer/skip virtualizer.harness.verifier
+  (:require [cljs.core.async :refer [go <! timeout]]
+            [reagent.core :as r]
+            [virtualizer.harness.spec :as spec]))
+
+(defonce !test-report
+  (r/atom {:running? false
+           :completed? false
+           :results []}))
+
+(defn- scroll-container []
+  (.querySelector js/document ".timeline-messages"))
+
+(defn- mounted-item-els [container]
+  (if container
+    (vec (array-seq (.querySelectorAll container "[data-item-id]")))
+    []))
+
+(defn- pick-mid-viewport-item [container]
+  (let [c-rect    (.getBoundingClientRect container)
+        mid-y     (+ (.-top c-rect) (* 0.5 (.-height c-rect)))
+        els       (mounted-item-els container)
+        valid-els (or (seq (remove #(= (.getAttribute % "data-item-type") "virtual") els))
+                      els)]
+    (first
+     (sort-by
+      (fn [el]
+        (let [r (.getBoundingClientRect el)]
+          (js/Math.abs (- (+ (.-top r) (* 0.5 (.-height r))) mid-y))))
+      valid-els))))
+
+(defn- relative-top [container el]
+  (when (and container el (.-isConnected el))
+    (- (.-top (.getBoundingClientRect el))
+       (.-top (.getBoundingClientRect container)))))
+
+(defn- audit-contiguous-geometry [container]
+  (let [els        (mounted-item-els container)
+        rects      (mapv #(.getBoundingClientRect %) els)
+        pair-count (max 0 (dec (count rects)))
+        adj-errors (for [i (range pair-count)
+                         :let [lower (nth rects i)
+                               upper (nth rects (inc i))
+                               gap   (js/Math.abs (- (.-top lower) (.-bottom upper)))]
+                         :when (> gap 0.75)]
+                     gap)
+        max-gap    (if (seq adj-errors) (apply max adj-errors) 0.0)]
+    {:pair-count pair-count
+     :max-gap-px max-gap
+     :pass?      (and (pos? pair-count) (<= max-gap 0.75))}))
+
+(defn- audit-subpixel-heights [container]
+  (let [els     (mounted-item-els container)
+        deltas  (keep
+                 (fn [el]
+                   (let [id     (.getAttribute el "data-item-id")
+                         calc-h (js/parseFloat (or (.getAttribute el "data-calc-height")
+                                                   (.getAttribute el "data-layout-height")
+                                                   "0"))
+                         dom-h  (.-height (.getBoundingClientRect el))
+                         err    (js/Math.abs (- dom-h calc-h))]
+                     (when (pos? calc-h)
+                       {:id id :dom dom-h :calc calc-h :err err})))
+                 els)
+        checked (count deltas)
+        max-err (if (seq deltas) (apply max (map :err deltas)) 999.0)
+        worst   (first (sort-by :err > deltas))]
+    {:checked checked
+     :max-err max-err
+     :worst   worst
+     :pass?   (and (pos? checked) (<= max-err 0.75))}))
+
+#_(defn reset-corpus! []
+  (let [fresh (spec/generate-synthetic-batch 100 100 1700000000000)]
+    (reset! !raw-corpus fresh)
+    (reset! !focus-mode? false)
+    (reset! !jump-target-id nil)
+    (reset! !width-override nil)
+    (send-worker! {:op        :set-items
+                   :stream-id "harness-room"
+                   :items     fresh})))
+
+
+(defn run-suite! [{:keys [!width-override !hydrated-items !mismeasured !focus-mode? !jump-target-id
+                          !forward-load-count prepend-fn! append-fn! append-batch-fn!
+                          toggle-defer-fn! inject-chaos-fn!]}]
+  (when-not (:running? @!test-report)
+    (reset! !test-report {:running? true :completed? false :results []})
+    (let [record! (fn [entry]
+                    (swap! !test-report update :results conj entry))]
+      (go
+        (let [container (scroll-container)]
+          (when container
+            (set! (.-scrollTop container) 0)
+            (<! (timeout 250))
+
+            (let [widths      [420 640 880 nil]
+                  width-stats (atom [])]
+              (doseq [w widths]
+                (reset! !width-override w)
+                (<! (timeout 350))
+                (let [h-audit (audit-subpixel-heights container)
+                      mis-cnt (count @!mismeasured)]
+                  (swap! width-stats conj {:width   (or w "flex-100%")
+                                           :max-err (:max-err h-audit)
+                                           :mis-cnt mis-cnt
+                                           :worst   (:worst h-audit)})))
+              (let [all-stats   @width-stats
+                    worst-err   (apply max (map :max-err all-stats))
+                    total-mis   (reduce + (map :mis-cnt all-stats))
+                    width-pass? (and (<= worst-err 0.75) (zero? total-mis))]
+                (record! {:name   "1. Multi-Width Subpixel Layout Parity (420px / 640px / 880px / Full)"
+                          :pass?  width-pass?
+                          :metric (str "max |DOM - Calc| = " (.toFixed (js/Number worst-err) 3) "px, worker-mismeasured = " total-mis)})))
+
+            (set! (.-scrollTop container) -1200)
+            (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+            (<! (timeout 250))
+
+            (let [geo (audit-contiguous-geometry container)]
+              (record! {:name   "2. Contiguous Tile Geometry (Zero Overlap / Zero Inter-Tile Gap)"
+                        :pass?  (:pass? geo)
+                        :metric (str "checked " (:pair-count geo) " adjacent boundaries, max gap = "
+                                     (.toFixed (js/Number (:max-gap-px geo)) 3) "px")}))
+
+            (let [anchor-el (pick-mid-viewport-item container)
+                  anchor-id (when anchor-el (.getAttribute anchor-el "data-item-id"))
+                  before-y  (relative-top container anchor-el)]
+              (prepend-fn!)
+              (<! (timeout 350))
+              (let [after-el (when anchor-id
+                               (.querySelector container (str "[data-item-id=\"" anchor-id "\"]")))
+                    after-y  (relative-top container after-el)
+                    drift    (if (and (some? before-y) (some? after-y))
+                               (js/Math.abs (- after-y before-y))
+                               999.0)]
+                (record! {:name   "3. Prepend 25 Items Anchor Stability"
+                          :pass?  (<= drift 0.5)
+                          :metric (str "anchor " anchor-id " viewport shift = " (.toFixed (js/Number drift) 3) "px")})))
+
+            (let [anchor-el (pick-mid-viewport-item container)
+                  anchor-id (when anchor-el (.getAttribute anchor-el "data-item-id"))
+                  before-y  (relative-top container anchor-el)]
+              (append-fn!)
+              (<! (timeout 300))
+              (let [after-el (when anchor-id
+                               (.querySelector container (str "[data-item-id=\"" anchor-id "\"]")))
+                    after-y  (relative-top container after-el)
+                    drift    (if (and (some? before-y) (some? after-y))
+                               (js/Math.abs (- after-y before-y))
+                               999.0)]
+                (record! {:name   "4. Below-Viewport Live Append Anchor Stability"
+                          :pass?  (<= drift 0.5)
+                          :metric (str "anchor " anchor-id " viewport shift = " (.toFixed (js/Number drift) 3) "px")})))
+
+            (set! (.-scrollTop container) 0)
+            (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+            (<! (timeout 250))
+            (toggle-defer-fn!)
+            (<! (timeout 300))
+            (toggle-defer-fn!)
+            (<! (timeout 300))
+            (let [st-after-defer (js/Math.abs (.-scrollTop container))]
+              (record! {:name   "5. Bottom-Lock Preservation Across ^:defer Mutation"
+                        :pass?  (<= st-after-defer 1.0)
+                        :metric (str "scrollTop drift from bottom = " (.toFixed (js/Number st-after-defer) 2) "px")}))
+
+            (let [start-count (count @!hydrated-items)
+                  stalls      (atom 0)
+                  hugged-top? (atom false)]
+              (dotimes [_ 4]
+                (let [before-cnt (count @!hydrated-items)
+                      max-s      (- (.-scrollHeight container) (.-clientHeight container))
+                      approach-s (max 0 (- max-s 280))]
+                  (set! (.-scrollTop container) (- approach-s))
+                  (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+                  (<! (timeout 30))
+                  (dotimes [_ 6]
+                    (let [cur-st (.-scrollTop container)
+                          lim-s  (- (.-scrollHeight container) (.-clientHeight container))]
+                      (set! (.-scrollTop container) (max (- lim-s) (- cur-st 35)))
+                      (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+                      (<! (timeout 25))))
+                  (<! (timeout 280))
+                  (let [after-cnt (count @!hydrated-items)
+                        new-max-s (- (.-scrollHeight container) (.-clientHeight container))
+                        cur-abs-s (js/Math.abs (.-scrollTop container))]
+                    (if (= after-cnt before-cnt)
+                      (swap! stalls inc)
+                      (when (< (- new-max-s cur-abs-s) 400)
+                        (reset! hugged-top? true))))))
+              (let [end-count   (count @!hydrated-items)
+                    added-items (- end-count start-count)]
+                (record! {:name   "6. Active-Scroll Top-Climb Pagination (Movable DateDivider & Top-Hug Immunity)"
+                          :pass?  (and (zero? @stalls) (not @hugged-top?) (>= added-items 100))
+                          :metric (str "paginated +" added-items " items across 4 active-scroll climbs, stalls = "
+                                       @stalls ", hugged-top = " @hugged-top?)})))
+
+            (reset! spec/!client-click-log [])
+            (let [sender-btn (.querySelector container ".timeline-sender-name")
+                  react-btn  (.querySelector container ".client-widget-badge")
+                  pill-btn   (.querySelector container ".reaction-pill")
+                  reply-btn  (.querySelector container ".timeline-reply-banner")]
+              (when sender-btn (.click sender-btn))
+              (when react-btn  (.click react-btn))
+              (when pill-btn   (.click pill-btn))
+              (when reply-btn  (.click reply-btn))
+              (<! (timeout 100))
+              (let [events     @spec/!client-click-log
+                    types-seen (set (map :type events))
+                    has-ids?   (every? #(or (string? (:id %)) (string? (:from %))) events)
+                    pass?      (and (>= (count events) 2)
+                                    (contains? types-seen :sender-click)
+                                    (contains? types-seen :react-boundary)
+                                    has-ids?)]
+                (record! {:name   "7. Lifted $fn_ptr & ^:react Boundary Dispatch Integrity"
+                          :pass?  pass?
+                          :metric (str "captured " (count events) " hydrated events with valid lexical env: " (pr-str types-seen))})))
+            (when inject-chaos-fn!
+              (set! (.-scrollTop container) -2200)
+              (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+              (<! (timeout 200))
+              (inject-chaos-fn! 96)
+              (loop [waited 0]
+                (when (and (< waited 1500)
+                           (nil? (.querySelector container ".unmeasured-media-box")))
+                  (<! (timeout 25))
+                  (recur (+ waited 25))))
+              (<! (timeout 150))
+              (let [max-jitter (atom 0.0)
+                    frames     (atom 0)]
+                (doseq [step (concat (repeat 30 -45) (repeat 50 45))]
+                  (let [anchor-el (pick-mid-viewport-item container)
+                        anchor-id (when anchor-el (.getAttribute anchor-el "data-item-id"))
+                        before-y  (relative-top container anchor-el)
+                        before-st (.-scrollTop container)
+                        _         (set! (.-scrollTop container) (+ before-st step))
+                        _         (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+                        _         (<! (timeout 24))
+                        after-el  (when anchor-id
+                                    (.querySelector container (str "[data-item-id=\"" anchor-id "\"]")))
+                        after-y   (relative-top container after-el)]
+                    (when (and (some? before-y) (some? after-y))
+                      (let [expected-dy (- step)
+                            actual-dy   (- after-y before-y)
+                            jitter      (js/Math.abs (- actual-dy expected-dy))]
+                        (swap! frames inc)
+                        (when (> jitter @max-jitter)
+                          (reset! max-jitter jitter))))))
+                (inject-chaos-fn! 0)
+                (loop [waited 0]
+                  (when (and (< waited 1500)
+                             (some? (.querySelector container ".unmeasured-media-box")))
+                    (<! (timeout 25))
+                    (recur (+ waited 25))))
+                (<! (timeout 250))
+                (let [lingering-mis (count @!mismeasured)]
+                  (record! {:name   "8. Active Scroll-Through Unmeasured Media Jitter (80 Frames)"
+                            :pass?  (and (pos? @frames) (<= @max-jitter 1.0) (zero? lingering-mis))
+                            :metric (str "checked " @frames " active scroll frames, max jitter = "
+                                         (.toFixed (js/Number @max-jitter) 3)
+                                         "px, lingering-mismeasured = " lingering-mis)}))))
+
+            (when (and !focus-mode? !jump-target-id append-batch-fn!)
+              (when !forward-load-count (reset! !forward-load-count 0))
+              (reset! !focus-mode? true)
+              (reset! !jump-target-id {:event-id "$msg-140"})
+              (<! (timeout 250))
+              (let [target-el (.querySelector container "[data-item-id=\"$msg-140\"]")
+                    target-y  (relative-top container target-el)
+                    ch        (.-clientHeight container)
+                    centered? (and (some? target-y)
+                                   (> target-y (* 0.15 ch))
+                                   (< target-y (* 0.85 ch)))]
+                (reset! !jump-target-id nil)
+                (when !forward-load-count (reset! !forward-load-count 0))
+                (set! (.-scrollTop container) 0)
+                (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+                (<! (timeout 220))
+                (let [fwd-loads (if !forward-load-count @!forward-load-count 1)
+                      anchor-el (pick-mid-viewport-item container)
+                      anchor-id (when anchor-el (.getAttribute anchor-el "data-item-id"))
+                      before-y  (relative-top container anchor-el)]
+                  (append-batch-fn!)
+                  (<! (timeout 300))
+                  (let [after-el    (when anchor-id
+                                      (.querySelector container (str "[data-item-id=\"" anchor-id "\"]")))
+                        after-y     (relative-top container after-el)
+                        drift       (if (and (some? before-y) (some? after-y))
+                                      (js/Math.abs (- after-y before-y))
+                                      999.0)
+                        st-shifted  (js/Math.abs (.-scrollTop container))
+                        jump-btn    (.querySelector js/document ".jump-to-bottom")
+                        _           (when jump-btn (.click jump-btn))
+                        _           (<! (timeout 150))
+                        exited-foc? (not @!focus-mode?)
+                        st-live     (js/Math.abs (.-scrollTop container))]
+                    (record! {:name   "9. Bi-Directional Focus-Mode Jump, Forward-Paginate Guard & Return-to-Live"
+                              :pass?  (and centered?
+                                           (<= fwd-loads 1)
+                                           (<= drift 0.5)
+                                           (> st-shifted 500)
+                                           exited-foc?
+                                           (<= st-live 2.0))
+                              :metric (str "jump centered = " (boolean centered?)
+                                           ", fwd-loads = " fwd-loads
+                                           ", +25 bottom-batch shift = " (.toFixed (js/Number drift) 3)
+                                           "px, return-to-live = " exited-foc?)})))))
+
+            ))
+
+        (let [final-results (:results @!test-report)
+              all-passed?   (every? :pass? final-results)]
+          (swap! !test-report assoc :running? false :completed? true :all-passed? all-passed?)
+          (set! js/window.__VIRTUALIZER_TEST_REPORT__ (clj->js @!test-report)))))))
