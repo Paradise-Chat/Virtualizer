@@ -101,6 +101,19 @@
     (set! (.-scrollTop el) 0)
     (.dispatchEvent el (js/Event. "scroll" #js {:bubbles true}))))
 
+(defn reset-harness! []
+  (let [fresh (spec/generate-synthetic-batch 100 100 1700000000000)]
+    (reset! !raw-corpus fresh)
+    (reset! !focus-mode? false)
+    (reset! !jump-target-id nil)
+    (reset! !width-override nil)
+    (reset! !loading-older? false)
+    (reset! !loading-newer? false)
+    (reset! !forward-load-count 0)
+    (reset! spec/!client-click-log [])
+    (send-worker! {:op    "reset-harness"
+                   :items fresh})))
+
 (defn harness-app []
   (let [items       @!hydrated-items
         items-map   (reduce (fn [acc it] (assoc acc (:id it) it)) {} items)
