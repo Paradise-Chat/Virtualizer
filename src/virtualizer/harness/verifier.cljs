@@ -81,7 +81,7 @@
                    :items     fresh})))
 
 
-(defn run-suite! [{:keys [!width-override !hydrated-items !mismeasured !focus-mode? !jump-target-id
+(defn run-suite! [{:keys [reset-fn! !width-override !hydrated-items !mismeasured !focus-mode? !jump-target-id
                           !forward-load-count prepend-fn! append-fn! append-batch-fn!
                           toggle-defer-fn! inject-chaos-fn!]}]
   (when-not (:running? @!test-report)
@@ -91,8 +91,11 @@
       (go
         (let [container (scroll-container)]
           (when container
+            (when reset-fn!
+              (reset-fn!))
             (set! (.-scrollTop container) 0)
-            (<! (timeout 250))
+            (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+            (<! (timeout 350))
 
             (let [widths      [420 640 880 nil]
                   width-stats (atom [])]
@@ -307,7 +310,56 @@
                                            ", +25 bottom-batch shift = " (.toFixed (js/Number drift) 3)
                                            "px, return-to-live = " exited-foc?)})))))
 
-            ))
+            (set! (.-scrollTop container) -1800)
+            (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+            (<! (timeout 200))
+            (let [step-pattern [-38 -64 -92 -48 -72 55 84 -68 -95 62 78 -52 68 90 -44 58]
+                  total-steps  120
+                  max-skip     (atom 0.0)
+                  anchor-drops (atom 0)
+                  checked-f    (atom 0)]
+              (dotimes [f total-steps]
+                (when (zero? (mod (inc f) 24))
+                  (append-fn!))
+                (when (and inject-chaos-fn! (= f 30))
+                  (inject-chaos-fn! 72))
+                (when (and inject-chaos-fn! (= f 75))
+                  (inject-chaos-fn! 112))
+                (let [raw-step  (nth step-pattern (mod f (count step-pattern)))
+                      cur-st    (.-scrollTop container)
+                      max-s     (max 0 (- (.-scrollHeight container) (.-clientHeight container)))
+                      next-st   (min -180.0 (max (- (max 300.0 (- max-s 250.0))) (+ cur-st raw-step)))
+                      act-step  (- next-st cur-st)
+                      anchor-el (pick-mid-viewport-item container)
+                      anchor-id (when anchor-el (.getAttribute anchor-el "data-item-id"))
+                      before-y  (relative-top container anchor-el)]
+                  (set! (.-scrollTop container) next-st)
+                  (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+                  (<! (timeout 20))
+                  (let [after-el (when anchor-id
+                                   (.querySelector container (str "[data-item-id=\"" anchor-id "\"]")))
+                        after-y  (relative-top container after-el)]
+                    (if (and (some? before-y) (some? after-y))
+                      (let [expected-dy (- act-step)
+                            actual-dy   (- after-y before-y)
+                            skip-err    (js/Math.abs (- actual-dy expected-dy))]
+                        (swap! checked-f inc)
+                        (when (> skip-err @max-skip)
+                          (reset! max-skip skip-err)))
+                      (when (some? before-y)
+                        (swap! anchor-drops inc))))))
+              (when inject-chaos-fn!
+                (inject-chaos-fn! 0)
+                (loop [waited 0]
+                  (when (and (< waited 1500)
+                             (some? (.querySelector container ".unmeasured-media-box")))
+                    (<! (timeout 25))
+                    (recur (+ waited 25)))))
+              (<! (timeout 250))
+              (record! {:name   "10. Prolonged Endurance Scroll + Concurrent Async Mutation Anchor Lock (120 Frames)"
+                        :pass?  (and (>= @checked-f 100) (zero? @anchor-drops) (<= @max-skip 1.0))
+                        :metric (str "checked " @checked-f " endurance frames with live appends & media resizes, max skip = "
+                                     (.toFixed (js/Number @max-skip) 3) "px, anchor-drops = " @anchor-drops)}))))
 
         (let [final-results (:results @!test-report)
               all-passed?   (every? :pass? final-results)]
