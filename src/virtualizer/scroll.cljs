@@ -65,16 +65,29 @@
 
 (defn refresh-anchors!
   ([scroll-el dom-nodes !anchor-state]
+   (refresh-anchors! scroll-el dom-nodes !anchor-state true))
+  ([scroll-el dom-nodes !anchor-state force-rebaseline?]
    (when (and scroll-el dom-nodes)
-     (let [scanned (scan-mounted-candidates scroll-el dom-nodes)
-           primary (or (first (filter :valid? scanned))
-                       (first scanned))
-           by-id   (reduce (fn [m c] (assoc m (:id c) c)) {} scanned)]
+     (let [prev-by-id (:by-id @!anchor-state {})
+           scanned    (scan-mounted-candidates scroll-el dom-nodes)
+           merged     (if force-rebaseline?
+                        scanned
+                        (mapv (fn [c]
+                                (if-let [prev (get prev-by-id (:id c))]
+                                  (assoc c
+                                         :c-offset   (:c-offset prev (:c-offset c))
+                                         :layout-top (if (pos? (:layout-top prev 0))
+                                                       (:layout-top prev)
+                                                       (:layout-top c)))
+                                  c))
+                              scanned))
+           primary    (or (first (filter #(and (:valid? %) (:in-vp? %)) merged))
+                          (first (filter :valid? merged))
+                          (first merged))
+           by-id      (reduce (fn [m c] (assoc m (:id c) c)) {} merged)]
        (reset! !anchor-state {:primary    primary
-                              :candidates scanned
-                              :by-id      by-id}))))
-  ([scroll-el dom-nodes !anchor-state _force-rebaseline?]
-   (refresh-anchors! scroll-el dom-nodes !anchor-state)))
+                              :candidates merged
+                              :by-id      by-id})))))
 
 (defn compensate-anchor! [scroll-el dom-nodes !anchor-state !scroll-top at-bottom? focus-mode? jumping?]
   (when (and scroll-el dom-nodes (not jumping?))
@@ -84,13 +97,14 @@
           (set! (.-scrollTop scroll-el) 0)
           (when (pos? @!scroll-top)
             (reset! !scroll-top 0)))
-        (refresh-anchors! scroll-el dom-nodes !anchor-state))
+        (refresh-anchors! scroll-el dom-nodes !anchor-state true))
       (let [candidates (:candidates @!anchor-state)
             resolve-el (fn [cand]
                          (let [el (.get ^js dom-nodes (:id cand))]
                            (when (and el (.-isConnected el))
                              (assoc cand :el el))))
-            active     (or (some #(when (:valid? %) (resolve-el %)) candidates)
+            active     (or (some #(when (and (:valid? %) (:in-vp? %)) (resolve-el %)) candidates)
+                           (some #(when (:valid? %) (resolve-el %)) candidates)
                            (some resolve-el candidates))]
         (when active
           (let [{:keys [c-offset]} (compute-c-offset scroll-el (:el active))
@@ -101,7 +115,7 @@
                 (set! (.-scrollTop scroll-el) new-raw-st)
                 (when (> (js/Math.abs (- new-abs-st @!scroll-top)) 1.0)
                   (reset! !scroll-top new-abs-st))))))
-        (refresh-anchors! scroll-el dom-nodes !anchor-state)))))
+        (refresh-anchors! scroll-el dom-nodes !anchor-state true)))))
 
 (defn center-target-element! [scroll-el dom-nodes target-id !anchor-state !scroll-top !at-bottom?]
   (when (and scroll-el dom-nodes target-id)
