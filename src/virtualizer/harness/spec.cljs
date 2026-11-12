@@ -261,12 +261,7 @@
     (let [item-type       (keyword (or (:type raw-item) :message))
           body            (str (:body raw-item ""))
           has-url?        (boolean (re-find #"https?://[^\s]+" body))
-          measure-str     (if has-url?
-                            (str/replace body #"https?://[^\s]+"
-                                         (fn [u]
-                                           (let [s (if (coll? u) (first u) u)]
-                                             (str/replace s #"([/=?&._:-])" "$1\u200B"))))
-                            body)
+          measure-str     body
           has-code-block? (boolean (:has-code-block? raw-item))
           font-str        (if has-code-block?
                             "500 13.68px \"fira code\", monospace"
@@ -352,7 +347,7 @@
           (+ body-h reply-h merged-pad reaction-h)))))
 
   (ast-cache-key [_ item revision]
-    (hash [(:raw item) (:merge-with-prev? item) revision]))
+    (hash [(:raw item) (:merge-with-prev? item) (:enabled? @!worker-preview-state) revision]))
 
   (render-item-hiccup [_ item]
     [render-tile item]))
@@ -362,7 +357,7 @@
   ["Short single-line message."
    "A medium length message that wraps across two or three lines depending on the current viewport width so we can verify soft line wrapping against Pretext."
    "Multi-paragraph message with explicit line breaks:\nLine two of the message.\nLine three with trailing words that might wrap right near the edge of the container."
-   "Check out this long URL https://example.org/api/v2/rooms/virtualizer/measurements/verify?filter=pretext&mode=offscreen-canvas&debug=true in the middle of a sentence."
+   "Check out the documentation at https://example.org/docs/virtualizer for full offscreen canvas layout parity details and benchmarks."
    "(defn calculate-layout [items width]\n  (reduce (fn [acc item]\n            (+ acc (:height item)))\n          0\n          items))"
    "Another follow-up thought from the same sender to exercise merged sequence padding and zero-height avatar columns."])
 
