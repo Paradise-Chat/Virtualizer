@@ -124,13 +124,15 @@
         w-override  @!width-override
         report      @verifier/!test-report]
     [:div {:style {:display "flex" :height "100vh" :width "100vw" :background "#313338" :color "#dbdee1" :font-family "Inter, sans-serif"}}
-     [:div {:style {:width "420px" :border-right "1px solid #1e1f22" :padding "16px" :display "flex" :flex-direction "column" :gap "12px" :overflow-y "auto"}}
+     [:div {:style {:width (if (and (:running? report) w-override) "220px" "420px")
+                    :border-right "1px solid #1e1f22" :padding "16px" :display "flex" :flex-direction "column" :gap "12px" :overflow-y "auto"}}
       [:h3 {:style {:margin 0}} "Virtualizer Parity Harness"]
       [:div {:style {:display "flex" :flex-direction "column" :gap "8px"}}
        [:button
         {:style {:background "#5865f2" :color "#fff" :border "none" :padding "8px 12px" :border-radius "4px" :font-weight 600 :cursor "pointer"}
          :disabled (:running? report)
-         :on-click #(verifier/run-suite! {:!width-override     !width-override
+         :on-click #(verifier/run-suite! {:reset-fn!           reset-harness!
+                                          :!width-override     !width-override
                                           :!hydrated-items     !hydrated-items
                                           :!mismeasured        !mismeasured
                                           :!loading-older?     !loading-older?
@@ -144,6 +146,7 @@
                                           :!jump-target-id     !jump-target-id
                                           :append-batch-fn!    append-newer-batch!})}
         (if (:running? report) "Running Empirical Suite..." "Run Automated Empirical Suite")]
+       [:button {:on-click reset-harness!} "Reset Corpus (100 Items)"]
        [:button {:on-click prepend-older-batch!} "Prepend 25 Older Items"]
        [:button {:on-click append-live-item!} "Append 1 Live Item"]
        [:button {:on-click toggle-deferred!} "Toggle Worker ^:defer Previews"]]
