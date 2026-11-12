@@ -1,5 +1,6 @@
 (ns ^:virtualizer/skip virtualizer.core
   (:require ["react" :as react]
+            [goog.object :as gobj]
             [reagent.core :as r]
             [virtualizer.layout :as layout]
             [virtualizer.metrics :as metrics]
@@ -14,6 +15,7 @@
   (let [id              (.-id props)
         item            (.-item props)
         item-type       (.-itemType props)
+        layout-bottom   (.-layoutBottom props)
         layout-height   (.-layoutHeight props)
         calc-height     (.-calcHeight props)
         layout-width    (.-layoutWidth props)
@@ -47,8 +49,9 @@
     (react/createElement "div"
                          #js {"data-item-id"       id
                               "data-item-type"     (str (or item-type ""))
+                              "data-layout-bottom" (str (or layout-bottom 0))
                               "data-layout-height" layout-height
-                              "data-calc-height"   calc-height
+                              "data-calc-height"   (if (some? calc-height) (str calc-height) "")
                               "data-layout-width"  layout-width
                               "data-ast-version"   (str (or ast-version ""))
                               "ref"                el-ref
@@ -86,10 +89,16 @@
         last-vis        (last visible-window)
         bottom-gap      (if first-vis (:bottom first-vis 0) total-height)
         top-gap         (if last-vis (max 0 (- total-height (+ (:bottom last-vis 0) (:height last-vis 0)))) 0)
+        seen-keys       (js/Set.)
         children        #js []]
 
     (react/useLayoutEffect
      (fn []
+       (when dom-nodes
+         (doseq [{:keys [id bottom height]} visible-window]
+           (when-let [el (.get ^js dom-nodes id)]
+             (.setAttribute el "data-layout-bottom" (str (or bottom 0)))
+             (.setAttribute el "data-layout-height" (str (or height 0))))))
        (when on-layout-pass
          (on-layout-pass))
        js/undefined))
@@ -102,28 +111,38 @@
                                                   "flexShrink"     0
                                                   "width"          "100%"}}))
 
-    (doseq [{:keys [id height calc-height layout-width ast-version] :as layout-item} visible-window]
-      (let [real-item (or (get items-map id) layout-item)
-            item-type (when-let [t (:type real-item)]
-                        (cond
-                          (string? t)  t
-                          (keyword? t) (name t)
-                          (object? t)  (.-name t)
-                          :else        (str t)))]
-        (.push children
-               (react/createElement MemoVirtualItemWrapper
-                                    #js {"key"           (str id)
-                                         "id"            id
-                                         "item"          real-item
-                                         "itemType"      item-type
-                                         "layoutHeight"  height
-                                         "calcHeight"    (or calc-height (:calc-height real-item) height)
-                                         "layoutWidth"   (or layout-width (:layout-width real-item) 0)
-                                         "astVersion"    (or ast-version (:ast-version real-item))
-                                         "jumpTargetId"  jump-target-id
-                                         "renderItem"    render-item
-                                         "itemResizeObs" item-resize-obs
-                                         "domNodes"      dom-nodes}))))
+    (doseq [{:keys [id bottom height calc-height layout-width ast-version] :as layout-item} visible-window]
+      (let [key-str (str id)]
+        (when (and (some? id) (not (.has seen-keys key-str)))
+          (.add seen-keys key-str)
+          (let [real-item (or (get items-map id) layout-item)
+                wd        (:worker-data real-item)
+                eff-ver   (or ast-version
+                              (:ast-version real-item)
+                              (when (and wd (object? wd))
+                                (gobj/get wd "ast-version")))
+                eff-calc  (or calc-height (:calc-height real-item))
+                item-type (when-let [t (:type real-item)]
+                            (cond
+                              (string? t)  t
+                              (keyword? t) (name t)
+                              (object? t)  (.-name t)
+                              :else        (str t)))]
+            (.push children
+                   (react/createElement MemoVirtualItemWrapper
+                                        #js {"key"           key-str
+                                             "id"            id
+                                             "item"          real-item
+                                             "itemType"      item-type
+                                             "layoutBottom"  (or bottom (:bottom real-item) 0)
+                                             "layoutHeight"  height
+                                             "calcHeight"    eff-calc
+                                             "layoutWidth"   (or layout-width (:layout-width real-item) 0)
+                                             "astVersion"    eff-ver
+                                             "jumpTargetId"  jump-target-id
+                                             "renderItem"    render-item
+                                             "itemResizeObs" item-resize-obs
+                                             "domNodes"      dom-nodes}))))))
 
     (.push children
            (react/createElement "div"
@@ -154,6 +173,28 @@
                                       {:font "400 15.2px Inter, sans-serif" :line-height 22.8}))
         !last-context     (atom {:width nil :theme nil :measured nil})
         !last-vis-ids     (atom nil)
+        !norm-cache       (atom {:raw-items nil :measured nil :items [] :items-map {}})
+        normalize-items!  (fn [raw-items raw-map measured]
+                            (let [cached @!norm-cache]
+                              (if (and (identical? raw-items (:raw-items cached))
+                                       (identical? raw-map (:raw-map cached))
+                                       (identical? measured (:measured cached)))
+                                cached
+                                (let [norm-items (layout/normalize-items-layout raw-items measured)
+                                      base-map   (or raw-map {})
+                                      norm-map   (reduce (fn [acc it]
+                                                           (let [id   (:id it)
+                                                                 orig (get base-map id)]
+                                                             (assoc acc id (if orig (merge orig it) it))))
+                                                         base-map
+                                                         norm-items)
+                                      entry      {:raw-items raw-items
+                                                  :raw-map   raw-map
+                                                  :measured  measured
+                                                  :items     norm-items
+                                                  :items-map norm-map}]
+                                  (reset! !norm-cache entry)
+                                  entry))))
         compensate-now!   (fn []
                             (when-let [el @!scroll-el]
                               (let [props   @!latest-props
@@ -255,11 +296,11 @@
       :reagent-render
       (fn [props]
         (reset! !latest-props props)
-        (let [items                  (:items props [])
+        (let [raw-items              (:items props [])
+              raw-map                (:items-map props)
+              measured               @!measured
+              {:keys [items items-map]} (normalize-items! raw-items raw-map measured)
               _                      (reset! !latest-items items)
-              items-map              (or (:items-map props)
-                                         (reduce (fn [acc it] (assoc acc (:id it) it)) {} items))
-              _measured              @!measured
               _width                 @!container-width
               _theme                 @!theme-metrics
               client-h               @!client-height
@@ -274,29 +315,36 @@
               pending-jump-item      (when (and jump-target-id (not= jump-target-id @!centered-jump))
                                        (get items-map jump-target-id))
               total-height           (layout/total-height items)
-              primary-anchor         (:primary @!anchor-state)
+              candidates             (:candidates @!anchor-state)
+              active-anchor          (when-not stick-to-bottom?
+                                       (or (some #(when (and (:valid? % true)
+                                                             (:in-vp? % true)
+                                                             (contains? items-map (:id %)))
+                                                    %)
+                                                 candidates)
+                                           (let [p (:primary @!anchor-state)]
+                                             (when (and p (:valid? p true) (contains? items-map (:id p)))
+                                               p))))
               anchor-item            (cond
                                        pending-jump-item
                                        pending-jump-item
 
-                                       (and primary-anchor
-                                            (:valid? primary-anchor true)
-                                            (not stick-to-bottom?))
-                                       (get items-map (:id primary-anchor))
+                                       active-anchor
+                                       (get items-map (:id active-anchor))
 
                                        :else nil)
               anchor-vis-offset      (if pending-jump-item
                                        (* 0.5 (+ client-h (:height pending-jump-item 0)))
-                                       (:vis-offset primary-anchor))
-              anchor-c-offset        (when (and (not pending-jump-item) anchor-item)
-                                       (:c-offset primary-anchor))
+                                       (:vis-offset active-anchor))
+              anchor-layout-top      (when (and (not pending-jump-item) active-anchor)
+                                       (:layout-top active-anchor))
               visible-window         (layout/get-visible-window items
                                                                 live-st
                                                                 client-h
                                                                 layout/default-overscan
                                                                 anchor-item
                                                                 anchor-vis-offset
-                                                                anchor-c-offset)
+                                                                anchor-layout-top)
               vis-ids                (mapv :id visible-window)
               _                      (when (and (:on-viewport-change props)
                                                 (not= vis-ids @!last-vis-ids))
@@ -339,12 +387,11 @@
                                      st-change?  (> (js/Math.abs (- raw-st prev-st)) 8.0)]
                                  (when bot-change?
                                    (reset! !at-bottom? now-bot?))
-                                 (if (or st-change? bot-change?)
-                                   (do
-                                     (reset! !scroll-top raw-st)
-                                     (r/flush)
-                                     (scroll/refresh-anchors! el !dom-nodes !anchor-state))
-                                   (scroll/refresh-anchors! el !dom-nodes !anchor-state))
+                                 (scroll/refresh-anchors! el !dom-nodes !anchor-state false)
+                                 (when (or st-change? bot-change?)
+                                   (reset! !scroll-top raw-st)
+                                   (r/flush)
+                                   (scroll/refresh-anchors! el !dom-nodes !anchor-state false))
                                  (scroll/check-pagination! el
                                                            @!latest-props
                                                            !pagination-state
