@@ -18,13 +18,19 @@
             raw-layout-h     (.getAttribute el "data-layout-height")
             raw-calc-h       (.getAttribute el "data-calc-height")
             ast-ver          (or (.getAttribute el "data-ast-version") "")
-            layout-h         (if raw-layout-h (js/parseFloat raw-layout-h) 0)
-            calc-h           (if raw-calc-h (js/parseFloat raw-calc-h) layout-h)
+            layout-h         (if (and raw-layout-h (pos? (.-length raw-layout-h)))
+                               (let [v (js/parseFloat raw-layout-h)]
+                                 (if (js/isNaN v) 0.0 v))
+                               0.0)
+            calc-h           (when (and raw-calc-h (pos? (.-length raw-calc-h)))
+                               (let [v (js/parseFloat raw-calc-h)]
+                                 (when (and (not (js/isNaN v)) (pos? v))
+                                   v)))
             used-h           (or current-measured layout-h)
             diff             (js/Math.abs (- dom-h used-h))
-            calc-diff        (js/Math.abs (- dom-h calc-h))]
+            calc-diff        (when calc-h (js/Math.abs (- dom-h calc-h)))]
         (cond
-          (and (some? current-measured) (<= calc-diff 0.75))
+          (and (some? current-measured) (some? calc-diff) (<= calc-diff 0.5))
           [id :clear]
 
           (and (> diff 0.75)
