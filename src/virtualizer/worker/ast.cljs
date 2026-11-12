@@ -14,9 +14,14 @@
 (defonce !pending-defer-check? (atom false))
 (defonce !item-revisions (atom {}))
 
+(defonce !dirty-offscreen-ids (atom #{}))
+
 (defn flush-ast-cache! []
   (reset! !ast-node-cache {})
-  (reset! !deferred-component-cache {}))
+  (reset! !deferred-component-cache {})
+  (reset! !dirty-offscreen-ids #{})
+  (reset! !pending-defer-check? false)
+  (reset! !item-revisions {}))
 
 (defn strip-fns [form]
   (walk/postwalk
@@ -26,35 +31,48 @@
        x))
    form))
 
-(defonce !dirty-offscreen-ids (atom #{}))
+(defn- eval-defer-chain [comp-fn args]
+  (loop [f   comp-fn
+         a   args
+         hop 0]
+    (let [raw-res (apply f a)
+          res     (if (fn? raw-res) (apply raw-res a) raw-res)]
+      (if (and (< hop 4)
+               (vector? res)
+               (fn? (first res))
+               (or (.-$defer_boundary (first res))
+                   (gobj/get (first res) "$defer_boundary")))
+        (recur (first res) (rest res) (inc hop))
+        res))))
 
 (defn check-deferred-components! []
-  (if @!is-scrolling?
-    (do
-      (reset! !pending-defer-check? true)
-      #{})
-    (let [visible-changed (transient #{})
-          active-ids      @!visible-active-ids]
-      (doseq [[e-id deferreds] @!deferred-component-cache]
-        (let [changed? (atom false)]
-          (doseq [{:keys [comp-fn args last-result]} deferreds]
-            (when-not @changed?
-              (try
-                (let [raw-res    (apply comp-fn args)
-                      new-result (if (fn? raw-res) (apply raw-res args) raw-res)
-                      stripped   (strip-fns new-result)]
-                  (when (not= stripped last-result)
-                    (reset! changed? true)))
-                (catch :default e
-                  (js/console.warn "Deferred evaluation error:" e)))))
-          (when @changed?
-            (swap! !item-revisions update e-id (fnil inc 0))
-            (swap! !ast-node-cache dissoc e-id)
-            (swap! !deferred-component-cache dissoc e-id)
-            (if (or (empty? active-ids) (contains? active-ids e-id))
-              (conj! visible-changed e-id)
-              (swap! !dirty-offscreen-ids conj e-id)))))
-      (persistent! visible-changed))))
+  (let [visible-changed (transient #{})
+        active-ids      @!visible-active-ids]
+    (doseq [[e-id deferreds] @!deferred-component-cache]
+      (let [changed? (atom false)]
+        (doseq [{:keys [comp-fn args last-result]} deferreds]
+          (when-not @changed?
+            (try
+              (let [new-result (eval-defer-chain comp-fn args)
+                    stripped   (strip-fns new-result)]
+                (when (not= stripped last-result)
+                  (reset! changed? true)))
+              (catch :default e
+                (js/console.warn "Deferred evaluation error:" e)))))
+        (when @changed?
+          (swap! !item-revisions update e-id (fnil inc 0))
+          (swap! !ast-node-cache dissoc e-id)
+          (swap! !deferred-component-cache dissoc e-id)
+          (if (or (empty? active-ids) (contains? active-ids e-id))
+            (conj! visible-changed e-id)
+            (swap! !dirty-offscreen-ids conj e-id)))))
+    (let [changed-set (persistent! visible-changed)]
+      (if @!is-scrolling?
+        (do
+          (when (seq changed-set)
+            (reset! !pending-defer-check? true))
+          changed-set)
+        changed-set))))
 
 (defn consume-newly-visible-dirty! [visible-ids]
   (let [vis-set (set visible-ids)
@@ -117,8 +135,10 @@
                (into [react-boundary] (map expand-hiccup children)))
              meta-key))
           (let [args         (rest node)
-                raw-res      (apply comp-fn args)
-                final-result (if (fn? raw-res) (apply raw-res args) raw-res)]
+                final-result (if defer-boundary
+                               (eval-defer-chain comp-fn args)
+                               (let [raw-res (apply comp-fn args)]
+                                 (if (fn? raw-res) (apply raw-res args) raw-res)))]
             (when (and defer-boundary @!current-event-id)
               (swap! !deferred-component-cache update @!current-event-id
                      (fnil conj [])
