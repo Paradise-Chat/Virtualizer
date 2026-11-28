@@ -1,0 +1,8 @@
+{
+  "site": "gallery.paradise.chat",
+  "title": "Tall Preview Card With Remote Artwork",
+  "description": "Exercises large unpredicted height delta (>180px) while maintaining sub-pixel anchor stability.",
+  "image": "/fixtures/images/thumb-tall.svg",
+  "imageWidth": 220,
+  "imageHeight": 170
+}

@@ -4,12 +4,54 @@
             [reagent.core :as r]
             [virtualizer.layout :as layout]
             [virtualizer.metrics :as metrics]
-            [virtualizer.scroll :as scroll]))
+            [virtualizer.scroll :as scroll]
+            [virtualizer.spec :as vspec]))
 
 (defn- normalize-jump-id [raw-id]
   (if (map? raw-id)
     (or (:event-id raw-id) (:id raw-id))
     raw-id))
+
+(defn- trackable-baseline-item? [item]
+  (let [id   (:id item)
+        id-s (when (some? id) (str id))
+        t    (:type item)
+        t-s  (cond
+               (keyword? t) (name t)
+               (string? t)  t
+               :else        nil)]
+    (and (some? id-s)
+         (not= t-s "virtual")
+         (not= id-s "read-marker")
+         (not (.startsWith id-s "virtual-"))
+         (not (.startsWith id-s "virt-"))
+         (not (.startsWith id-s "date-divider-")))))
+
+(defn- default-count-new-item? [item]
+  (and (trackable-baseline-item? item)
+       (not (:is-local? item))
+       (not (:is-own? item))))
+
+(defn- build-seen-id-set [items]
+  (let [s (js/Set.)]
+    (doseq [it items]
+      (when (trackable-baseline-item? it)
+        (.add s (str (:id it)))))
+    s))
+
+(defn- count-new-tail-items [items seen-ids count-fn]
+  (if (or (nil? seen-ids) (zero? (.-size seen-ids)))
+    {:count 0 :reset? true}
+    (loop [idx       (dec (count items))
+           new-count 0]
+      (if (< idx 0)
+        {:count 0 :reset? true}
+        (let [it (nth items idx)
+              id (:id it)]
+          (if (and (some? id) (.has seen-ids (str id)))
+            {:count new-count :reset? false}
+            (recur (dec idx)
+                   (if (count-fn it) (inc new-count) new-count))))))))
 
 (defn VirtualItemWrapper [^js props]
   (let [id              (.-id props)
@@ -159,10 +201,14 @@
         !dom-nodes        (js/Map.)
         !anchor-state     (atom {:primary nil :candidates [] :by-id {}})
         !pagination-state (atom {:older-sig nil :older-ts 0 :newer-sig nil :newer-ts 0})
-        !scroll-top       (r/atom 0)
-        !at-bottom?       (r/atom true)
-        !jumping?         (atom false)
-        !centered-jump    (atom nil)
+        !scroll-top        (r/atom 0)
+        !at-bottom?        (r/atom true)
+        !jumping?          (atom false)
+        !returning-to-live? (atom false)
+        !jump-timer        (atom nil)
+        !momentum-timer    (atom nil)
+        !settle-raf        (atom nil)
+        !centered-jump     (atom nil)
         !scroll-timer     (atom nil)
         !latest-props     (atom initial-props)
         !latest-items     (atom (:items initial-props []))
@@ -173,6 +219,8 @@
                                       {:font "400 15.2px Inter, sans-serif" :line-height 22.8}))
         !last-context     (atom {:width nil :theme nil :measured nil})
         !last-vis-ids     (atom nil)
+        !seen-tail-ids    (atom nil)
+        !seen-baseline    (atom nil)
         !norm-cache       (atom {:raw-items nil :measured nil :items [] :items-map {}})
         normalize-items!  (fn [raw-items raw-map measured]
                             (let [cached @!norm-cache]
@@ -195,15 +243,66 @@
                                                   :items-map norm-map}]
                                   (reset! !norm-cache entry)
                                   entry))))
+        restore-overflow!  (fn []
+                             (when-let [el @!scroll-el]
+                               (set! (.. el -style -overflowY) "auto")
+                               (try
+                                 (set! (.. el -style -WebkitOverflowScrolling) "touch")
+                                 (catch :default _ nil))))
+        lock-overflow!     (fn [el]
+                             (when el
+                               (set! (.. el -style -overflowY) "hidden")
+                               (try
+                                 (set! (.. el -style -WebkitOverflowScrolling) "auto")
+                                 (catch :default _ nil))))
+        clear-jump-timers! (fn []
+                             (when-let [t @!jump-timer]
+                               (js/clearTimeout t)
+                               (reset! !jump-timer nil))
+                             (when-let [mt @!momentum-timer]
+                               (js/clearTimeout mt)
+                               (reset! !momentum-timer nil))
+                             (when-let [raf @!settle-raf]
+                               (js/cancelAnimationFrame raf)
+                               (reset! !settle-raf nil))
+                             (restore-overflow!))
         compensate-now!   (fn []
                             (when-let [el @!scroll-el]
                               (let [props   @!latest-props
                                     jump-id (normalize-jump-id (:jump-target-id props))]
                                 (when (nil? jump-id)
                                   (reset! !centered-jump nil))
-                                (if (and jump-id (not= jump-id @!centered-jump))
+                                (cond
+                                  @!returning-to-live?
+                                  (when-not (:focus-mode? props)
+                                    (when (> (js/Math.abs (.-scrollTop el)) 0.5)
+                                      (set! (.-scrollTop el) 0))
+                                    (when (pos? @!scroll-top)
+                                      (reset! !scroll-top 0))
+                                    (when-not @!at-bottom?
+                                      (reset! !at-bottom? true))
+                                    (when (seq (:items props))
+                                      (scroll/refresh-anchors! el !dom-nodes !anchor-state true)
+                                      (when-not @!settle-raf
+                                        (reset! !settle-raf
+                                                (js/requestAnimationFrame
+                                                 (fn []
+                                                   (reset! !settle-raf nil)
+                                                   (clear-jump-timers!)
+                                                   (when-let [cur-el @!scroll-el]
+                                                     (set! (.-scrollTop cur-el) 0)
+                                                     (scroll/refresh-anchors! cur-el !dom-nodes !anchor-state true))
+                                                   (reset! !scroll-top 0)
+                                                   (reset! !at-bottom? true)
+                                                   (reset! !centered-jump nil)
+                                                   (reset! !returning-to-live? false)
+                                                   (reset! !jumping? false)))))))
+
+                                  (and jump-id (not= jump-id @!centered-jump))
                                   (when (scroll/center-target-element! el !dom-nodes jump-id !anchor-state !scroll-top !at-bottom?)
                                     (reset! !centered-jump jump-id))
+
+                                  :else
                                   (scroll/compensate-anchor! el
                                                              !dom-nodes
                                                              !anchor-state
@@ -226,20 +325,74 @@
         do-jump-bottom!   (fn []
                             (let [props          @!latest-props
                                   return-live-fn (or (:on-return-to-live props) (:on-jump-live props))]
+                              (clear-jump-timers!)
                               (reset! !pagination-state {:older-sig nil :older-ts 0 :newer-sig nil :newer-ts 0})
+                              (reset! !anchor-state {:primary nil :candidates [] :by-id {}})
                               (if (and (:focus-mode? props) return-live-fn)
                                 (do
                                   (reset! !jumping? true)
-                                  (reset! !centered-jump nil)
-                                  (return-live-fn)
-                                  (js/requestAnimationFrame #(reset! !jumping? false)))
+                                  (reset! !returning-to-live? true)
+                                  (reset! !seen-tail-ids nil)
+                                  (reset! !seen-baseline nil)
+                                  (when-let [clear-fn (:clear-pending! item-resize-obs)]
+                                    (clear-fn))
+                                  (when (seq @!measured)
+                                    (reset! !measured {}))
+                                  (when-let [el @!scroll-el]
+                                    (lock-overflow! el)
+                                    (set! (.-scrollTop el) 0)
+                                    (reset! !scroll-top 0)
+                                    (reset! !at-bottom? true)
+                                    (reset! !momentum-timer
+                                            (js/setTimeout
+                                             (fn []
+                                               (reset! !momentum-timer nil)
+                                               (restore-overflow!)
+                                               (when-let [cur-el @!scroll-el]
+                                                 (set! (.-scrollTop cur-el) 0)))
+                                             90)))
+                                  (reset! !jump-timer
+                                          (js/setTimeout
+                                           (fn []
+                                             (reset! !jump-timer nil)
+                                             (restore-overflow!)
+                                             (when-let [cur-el @!scroll-el]
+                                               (set! (.-scrollTop cur-el) 0)
+                                               (scroll/refresh-anchors! cur-el !dom-nodes !anchor-state true))
+                                             (reset! !scroll-top 0)
+                                             (reset! !at-bottom? true)
+                                             (reset! !returning-to-live? false)
+                                             (reset! !jumping? false))
+                                           4000))
+                                  (return-live-fn))
                                 (when-let [el @!scroll-el]
                                   (reset! !jumping? true)
+                                  (reset! !returning-to-live? false)
+                                  (lock-overflow! el)
                                   (set! (.-scrollTop el) 0)
                                   (reset! !scroll-top 0)
                                   (reset! !at-bottom? true)
+                                  (r/flush)
+                                  (set! (.-scrollTop el) 0)
                                   (scroll/refresh-anchors! el !dom-nodes !anchor-state true)
-                                  (js/requestAnimationFrame #(reset! !jumping? false))))))
+                                  (reset! !momentum-timer
+                                          (js/setTimeout
+                                           (fn []
+                                             (reset! !momentum-timer nil)
+                                             (restore-overflow!)
+                                             (when-let [cur-el @!scroll-el]
+                                               (set! (.-scrollTop cur-el) 0))
+                                             (reset! !settle-raf
+                                                     (js/requestAnimationFrame
+                                                      (fn []
+                                                        (reset! !settle-raf nil)
+                                                        (when-let [cur-el @!scroll-el]
+                                                          (set! (.-scrollTop cur-el) 0)
+                                                          (scroll/refresh-anchors! cur-el !dom-nodes !anchor-state true))
+                                                        (reset! !scroll-top 0)
+                                                        (reset! !at-bottom? true)
+                                                        (reset! !jumping? false)))))
+                                           90))))))
         sync-context!     (fn [props]
                             (when-let [on-change (:on-layout-context-change props)]
                               (let [items         (:items props [])
@@ -271,6 +424,10 @@
       :component-did-mount
       (fn [this]
         (let [props (r/props this)]
+          (when (vspec/validate-specs?)
+            (let [{:keys [valid? explain]} (vspec/validate-list-props props)]
+              (when-not valid?
+                (js/console.warn "[Virtualizer Spec] Invalid virtualized-list props:" explain))))
           (reset! !latest-props props)
           (sync-context! props)))
 
@@ -288,6 +445,7 @@
 
       :component-will-unmount
       (fn [_]
+        (clear-jump-timers!)
         (when-let [t @!scroll-timer] (js/clearTimeout t))
         (metrics/disconnect-all! item-resize-obs)
         (metrics/disconnect-all! theme-obs)
@@ -298,21 +456,28 @@
         (reset! !latest-props props)
         (let [raw-items              (:items props [])
               raw-map                (:items-map props)
-              measured               @!measured
+              lookup-map             (or raw-map
+                                         (reduce (fn [acc it] (assoc acc (:id it) it)) {} raw-items))
+              measured               (metrics/prune-stale-measurements @!measured lookup-map)
               {:keys [items items-map]} (normalize-items! raw-items raw-map measured)
               _                      (reset! !latest-items items)
               _width                 @!container-width
               _theme                 @!theme-metrics
               client-h               @!client-height
               st                     @!scroll-top
-              live-st                (if-let [el @!scroll-el]
-                                       (js/Math.abs (.-scrollTop el))
-                                       st)
               at-bottom?             @!at-bottom?
               focus-mode?            (boolean (:focus-mode? props))
-              stick-to-bottom?       (and at-bottom? (not focus-mode?))
+              returning-live?        @!returning-to-live?
+              stick-to-bottom?       (or returning-live? (and at-bottom? (not focus-mode?)))
+              live-st                (if stick-to-bottom?
+                                       0
+                                       (if-let [el @!scroll-el]
+                                         (js/Math.abs (.-scrollTop el))
+                                         st))
               jump-target-id         (normalize-jump-id (:jump-target-id props))
-              pending-jump-item      (when (and jump-target-id (not= jump-target-id @!centered-jump))
+              pending-jump-item      (when (and (not returning-live?)
+                                                jump-target-id
+                                                (not= jump-target-id @!centered-jump))
                                        (get items-map jump-target-id))
               total-height           (layout/total-height items)
               candidates             (:candidates @!anchor-state)
@@ -356,7 +521,29 @@
               render-sticks          (:render-measuring-sticks props)
               render-jump-btn        (:render-jump-button props)
               render-empty           (or (:render-empty props) (:render-empty-state props))
-              render-loading         (:render-loading-overlay props)]
+              render-loading         (:render-loading-overlay props)
+              count-new-fn           (or (:count-new-item? props) default-count-new-item?)
+              new-below-count        (cond
+                                       (or focus-mode? (empty? items))
+                                       (do
+                                         (reset! !seen-tail-ids nil)
+                                         (reset! !seen-baseline nil)
+                                         0)
+
+                                       at-bottom?
+                                       (do
+                                         (when-not (identical? items @!seen-baseline)
+                                           (reset! !seen-tail-ids (build-seen-id-set items))
+                                           (reset! !seen-baseline items))
+                                         0)
+
+                                       :else
+                                       (let [{:keys [count reset?]}
+                                             (count-new-tail-items items @!seen-tail-ids count-new-fn)]
+                                         (when reset?
+                                           (reset! !seen-tail-ids (build-seen-id-set items))
+                                           (reset! !seen-baseline items))
+                                         count))]
           [:div {:class wrapper-class
                  :style {:flex           1
                          :display        "flex"
@@ -379,35 +566,39 @@
                               :overflow-y      "auto"
                               :min-height      0}
                   :on-scroll (fn [e]
-                               (let [el          (.-currentTarget e)
-                                     raw-st      (js/Math.abs (.-scrollTop el))
-                                     now-bot?    (<= raw-st 2.0)
-                                     prev-st     @!scroll-top
-                                     bot-change? (not= now-bot? @!at-bottom?)
-                                     st-change?  (> (js/Math.abs (- raw-st prev-st)) 8.0)]
-                                 (when bot-change?
-                                   (reset! !at-bottom? now-bot?))
-                                 (scroll/refresh-anchors! el !dom-nodes !anchor-state false)
-                                 (when (or st-change? bot-change?)
-                                   (reset! !scroll-top raw-st)
-                                   (r/flush)
-                                   (scroll/refresh-anchors! el !dom-nodes !anchor-state false))
-                                 (scroll/check-pagination! el
-                                                           @!latest-props
-                                                           !pagination-state
-                                                           @!jumping?
-                                                           @!centered-jump)
-                                 (when-let [on-scroll-state (:on-scroll-state-change @!latest-props)]
-                                   (when-not @!scroll-timer
-                                     (on-scroll-state true))
-                                   (when-let [t @!scroll-timer]
-                                     (js/clearTimeout t))
-                                   (reset! !scroll-timer
-                                           (js/setTimeout
-                                            (fn []
-                                              (reset! !scroll-timer nil)
-                                              (on-scroll-state false))
-                                            150)))))}
+                               (let [el (.-currentTarget e)]
+                                 (if @!jumping?
+                                   (when (and (or @!returning-to-live? @!at-bottom?)
+                                              (> (js/Math.abs (.-scrollTop el)) 0.5))
+                                     (set! (.-scrollTop el) 0))
+                                   (let [raw-st      (js/Math.abs (.-scrollTop el))
+                                         now-bot?    (<= raw-st 2.0)
+                                         prev-st     @!scroll-top
+                                         bot-change? (not= now-bot? @!at-bottom?)
+                                         st-change?  (> (js/Math.abs (- raw-st prev-st)) 8.0)]
+                                     (when bot-change?
+                                       (reset! !at-bottom? now-bot?))
+                                     (scroll/refresh-anchors! el !dom-nodes !anchor-state false)
+                                     (when (or st-change? bot-change?)
+                                       (reset! !scroll-top raw-st)
+                                       (r/flush)
+                                       (scroll/refresh-anchors! el !dom-nodes !anchor-state false))
+                                     (scroll/check-pagination! el
+                                                               @!latest-props
+                                                               !pagination-state
+                                                               @!jumping?
+                                                               @!centered-jump)
+                                     (when-let [on-scroll-state (:on-scroll-state-change @!latest-props)]
+                                       (when-not @!scroll-timer
+                                         (on-scroll-state true))
+                                       (when-let [t @!scroll-timer]
+                                         (js/clearTimeout t))
+                                       (reset! !scroll-timer
+                                               (js/setTimeout
+                                                (fn []
+                                                  (reset! !scroll-timer nil)
+                                                  (on-scroll-state false))
+                                                150)))))))}
             (if (and (empty? items) render-empty)
               (render-empty)
               (react/createElement VirtualItemsRenderer
@@ -421,4 +612,4 @@
                                         "onLayoutPass"  compensate-now!}))]
 
            (when (and (or (not at-bottom?) focus-mode?) render-jump-btn)
-             (render-jump-btn do-jump-bottom! focus-mode?))]))})))
+             (render-jump-btn do-jump-bottom! focus-mode? new-below-count))]))})))

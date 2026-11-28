@@ -3,7 +3,7 @@
             [clojure.string :as str]
             [clojure.walk :as walk]
             [goog.object :as gobj]
-            [virtualizer.protocol :as proto]))
+            [virtualizer.spec :as vspec]))
 
 (def install-dom-shims! dom-shim/install-dom-shims!)
 (defonce !ast-node-cache (atom {}))
@@ -13,10 +13,12 @@
 (defonce !is-scrolling? (atom false))
 (defonce !pending-defer-check? (atom false))
 (defonce !item-revisions (atom {}))
+(defonce !cache-epoch (atom 0))
 
 (defonce !dirty-offscreen-ids (atom #{}))
 
 (defn flush-ast-cache! []
+  (swap! !cache-epoch inc)
   (reset! !ast-node-cache {})
   (reset! !deferred-component-cache {})
   (reset! !dirty-offscreen-ids #{})
@@ -37,7 +39,7 @@
          hop 0]
     (let [raw-res (apply f a)
           res     (if (fn? raw-res) (apply raw-res a) raw-res)]
-      (if (and (< hop 4)
+      (if (and (< hop 6)
                (vector? res)
                (fn? (first res))
                (or (.-$defer_boundary (first res))
@@ -46,33 +48,31 @@
         res))))
 
 (defn check-deferred-components! []
-  (let [visible-changed (transient #{})
-        active-ids      @!visible-active-ids]
-    (doseq [[e-id deferreds] @!deferred-component-cache]
-      (let [changed? (atom false)]
-        (doseq [{:keys [comp-fn args last-result]} deferreds]
-          (when-not @changed?
-            (try
-              (let [new-result (eval-defer-chain comp-fn args)
-                    stripped   (strip-fns new-result)]
-                (when (not= stripped last-result)
-                  (reset! changed? true)))
-              (catch :default e
-                (js/console.warn "Deferred evaluation error:" e)))))
-        (when @changed?
-          (swap! !item-revisions update e-id (fnil inc 0))
-          (swap! !ast-node-cache dissoc e-id)
-          (swap! !deferred-component-cache dissoc e-id)
-          (if (or (empty? active-ids) (contains? active-ids e-id))
-            (conj! visible-changed e-id)
-            (swap! !dirty-offscreen-ids conj e-id)))))
-    (let [changed-set (persistent! visible-changed)]
-      (if @!is-scrolling?
-        (do
-          (when (seq changed-set)
-            (reset! !pending-defer-check? true))
-          changed-set)
-        changed-set))))
+  (if @!is-scrolling?
+    (do
+      (reset! !pending-defer-check? true)
+      #{})
+    (let [visible-changed (transient #{})
+          active-ids      @!visible-active-ids]
+      (doseq [[e-id deferreds] @!deferred-component-cache]
+        (let [changed? (atom false)]
+          (doseq [{:keys [comp-fn args last-result]} deferreds]
+            (when-not @changed?
+              (try
+                (let [new-result (eval-defer-chain comp-fn args)
+                      stripped   (strip-fns new-result)]
+                  (when (not= stripped last-result)
+                    (reset! changed? true)))
+                (catch :default e
+                  (js/console.warn "Deferred evaluation error:" e)))))
+          (when @changed?
+            (swap! !item-revisions update e-id (fnil inc 0))
+            (swap! !ast-node-cache dissoc e-id)
+            (swap! !deferred-component-cache dissoc e-id)
+            (if (or (empty? active-ids) (contains? active-ids e-id))
+              (conj! visible-changed e-id)
+              (swap! !dirty-offscreen-ids conj e-id)))))
+      (persistent! visible-changed))))
 
 (defn consume-newly-visible-dirty! [visible-ids]
   (let [vis-set (set visible-ids)
@@ -456,48 +456,51 @@
     out))
 
 (defn build-ast-tree [spec laid-out]
-  (mapv (fn [item]
-          (let [id           (:id item)
-                rev          (get @!item-revisions id 0)
-                cache-key    (proto/ast-cache-key spec item rev)
-                cached-entry (get @!ast-node-cache id)]
-            (if (and cached-entry (= (:cache-key cached-entry) cache-key))
-              (assoc item
-                     :worker-data (:pojo cached-entry)
-                     :lambda-paths (:lambda-paths cached-entry))
-              (let [previous-id @!current-event-id]
-                (reset! !current-event-id id)
-                (try
-                  (swap! !deferred-component-cache dissoc id)
-                  (let [hiccup-ast     (proto/render-item-hiccup spec item)
-                        expanded       (expand-hiccup hiccup-ast)
-                        pojo           (hiccup->pojo expanded)
-                        versioned-pojo (when (and pojo (object? pojo))
-                                         (gobj/set pojo "ast-version" cache-key)
-                                         pojo)
-                        item-paths     (if versioned-pojo
-                                         (extract-lambda-paths versioned-pojo)
-                                         #js [])]
-                    (swap! !ast-node-cache
-                           (fn [m]
-                             (let [m' (assoc m id {:cache-key    cache-key
-                                                   :pojo         versioned-pojo
-                                                   :lambda-paths item-paths})]
-                               (if (> (count m') 2000)
-                                 (let [evictable  (remove @!visible-active-ids (keys m'))
-                                       evicted-id (first evictable)]
-                                   (if evicted-id
-                                     (do
-                                       (swap! !deferred-component-cache dissoc evicted-id)
-                                       (dissoc m' evicted-id))
-                                     m'))
-                                 m'))))
-                    (assoc item
-                           :worker-data versioned-pojo
-                           :lambda-paths item-paths))
-                  (catch :default e
-                    (js/console.error "[Virtualizer AST Error] item:" id e)
-                    (assoc item :worker-data nil :lambda-paths #js []))
-                  (finally
-                    (reset! !current-event-id previous-id)))))))
-        laid-out))
+  (let [compiled  (vspec/ensure-layout spec)
+        key-fn    (vspec/layout-hook compiled :ast-cache-key)
+        render-fn (vspec/layout-hook compiled :render-item-hiccup)]
+    (mapv (fn [item]
+            (let [id           (:id item)
+                  rev          (+ (* @!cache-epoch 1000000) (get @!item-revisions id 0))
+                  cache-key    (key-fn item rev)
+                  cached-entry (get @!ast-node-cache id)]
+              (if (and cached-entry (= (:cache-key cached-entry) cache-key))
+                (assoc item
+                       :worker-data (:pojo cached-entry)
+                       :lambda-paths (:lambda-paths cached-entry))
+                (let [previous-id @!current-event-id]
+                  (reset! !current-event-id id)
+                  (try
+                    (swap! !deferred-component-cache dissoc id)
+                    (let [hiccup-ast     (render-fn item)
+                          expanded       (expand-hiccup hiccup-ast)
+                          pojo           (hiccup->pojo expanded)
+                          versioned-pojo (when (and pojo (object? pojo))
+                                           (gobj/set pojo "ast-version" cache-key)
+                                           pojo)
+                          item-paths     (if versioned-pojo
+                                           (extract-lambda-paths versioned-pojo)
+                                           #js [])]
+                      (swap! !ast-node-cache
+                             (fn [m]
+                               (let [m' (assoc m id {:cache-key    cache-key
+                                                     :pojo         versioned-pojo
+                                                     :lambda-paths item-paths})]
+                                 (if (> (count m') 2000)
+                                   (let [evictable  (remove @!visible-active-ids (keys m'))
+                                         evicted-id (first evictable)]
+                                     (if evicted-id
+                                       (do
+                                         (swap! !deferred-component-cache dissoc evicted-id)
+                                         (dissoc m' evicted-id))
+                                       m'))
+                                   m'))))
+                      (assoc item
+                             :worker-data versioned-pojo
+                             :lambda-paths item-paths))
+                    (catch :default e
+                      (js/console.error "[Virtualizer AST Error] item:" id e)
+                      (assoc item :worker-data nil :lambda-paths #js []))
+                    (finally
+                      (reset! !current-event-id previous-id)))))))
+          laid-out)))

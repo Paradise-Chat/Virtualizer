@@ -228,6 +228,62 @@
     font-weight: 600;
     color: #949ba4;
     text-transform: uppercase;
+  }
+  .link-preview-container.is-loading {
+    margin-top: 6px;
+    height: 48px;
+    border-radius: 6px;
+    background: linear-gradient(90deg, #2b2d31 25%, #383a40 50%, #2b2d31 75%);
+    border-left: 3px solid #5865f2;
+    padding: 8px 12px;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    color: #949ba4;
+    font-size: 12px;
+  }
+  .rich-embed-card {
+    margin-top: 6px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    background: #2b2d31;
+    border-left: 3px solid #5865f2;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-width: 420px;
+  }
+  .embed-site {
+    font-size: 11px;
+    font-weight: 600;
+    color: #949ba4;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .embed-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: #00a8fc;
+    line-height: 1.3;
+  }
+  .embed-description {
+    font-size: 12.5px;
+    color: #dbdee1;
+    line-height: 1.35;
+  }
+  .embed-thumbnail-wrap {
+    margin-top: 6px;
+    border-radius: 6px;
+    overflow: hidden;
+    line-height: 0;
+  }
+  .embed-thumbnail-img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    border-radius: 6px;
+    cursor: pointer;
   }")
 
 (defn ensure-harness-styles! []

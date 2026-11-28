@@ -74,11 +74,16 @@
                         scanned
                         (mapv (fn [c]
                                 (if-let [prev (get prev-by-id (:id c))]
-                                  (assoc c
-                                         :c-offset   (:c-offset prev (:c-offset c))
-                                         :layout-top (if (pos? (:layout-top prev 0))
-                                                       (:layout-top prev)
-                                                       (:layout-top c)))
+                                  (let [prev-lt (:layout-top prev 0)
+                                        curr-lt (:layout-top c 0)
+                                        same-lt? (and (pos? prev-lt)
+                                                      (pos? curr-lt)
+                                                      (<= (js/Math.abs (- curr-lt prev-lt)) 0.5))]
+                                    (if same-lt?
+                                      (assoc c
+                                             :c-offset   (:c-offset prev (:c-offset c))
+                                             :layout-top prev-lt)
+                                      c))
                                   c))
                               scanned))
            primary    (or (first (filter #(and (:valid? %) (:in-vp? %)) merged))
@@ -111,10 +116,10 @@
                 delta-c            (- c-offset (:c-offset active))]
             (when (> (js/Math.abs delta-c) 0.25)
               (let [new-raw-st (min 0.0 (+ (.-scrollTop scroll-el) delta-c))
-                    new-abs-st (js/Math.abs new-raw-st)]
-                (set! (.-scrollTop scroll-el) new-raw-st)
-                (when (> (js/Math.abs (- new-abs-st @!scroll-top)) 1.0)
-                  (reset! !scroll-top new-abs-st))))))
+                    _          (set! (.-scrollTop scroll-el) new-raw-st)
+                    actual-st  (js/Math.abs (.-scrollTop scroll-el))]
+                (when (> (js/Math.abs (- actual-st @!scroll-top)) 1.0)
+                  (reset! !scroll-top actual-st))))))
         (refresh-anchors! scroll-el dom-nodes !anchor-state true)))))
 
 (defn center-target-element! [scroll-el dom-nodes target-id !anchor-state !scroll-top !at-bottom?]

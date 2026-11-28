@@ -26,6 +26,10 @@
 (defonce !root (atom nil))
 (defonce !focus-mode? (r/atom false))
 (defonce !jump-target-id (r/atom nil))
+(defonce !remote-enabled? (r/atom false))
+(defonce !remote-delay-ms (r/atom 100))
+(defonce !remote-stats
+  (r/atom {:loading 0 :success 0 :error 0 :replies-loading 0 :replies-success 0}))
 
 (defn send-worker! [payload]
   (when-let [w @!worker]
@@ -61,6 +65,19 @@
 
 (defn toggle-deferred! []
   (send-worker! {:op "toggle-deferred-preview"}))
+
+(defn set-remote-deferred!
+  ([enabled?]
+   (set-remote-deferred! enabled? @!remote-delay-ms))
+  ([enabled? delay-ms]
+   (reset! !remote-enabled? (boolean enabled?))
+   (reset! !remote-delay-ms delay-ms)
+   (send-worker! {:op      "set-remote-deferred"
+                  :enabled (boolean enabled?)
+                  :delayMs delay-ms})))
+
+(defn flush-remote-caches! []
+  (send-worker! {:op "flush-remote-caches"}))
 
 (defn inject-chaos! [extra-h]
   (let [updated (mapv (fn [idx item]
@@ -110,6 +127,9 @@
     (reset! !loading-older? false)
     (reset! !loading-newer? false)
     (reset! !forward-load-count 0)
+    (reset! !remote-enabled? false)
+    (reset! !remote-delay-ms 100)
+    (reset! !remote-stats {:loading 0 :success 0 :error 0 :replies-loading 0 :replies-success 0})
     (reset! spec/!client-click-log [])
     (send-worker! {:op    "reset-harness"
                    :items fresh})))
@@ -122,6 +142,9 @@
         loading?    @!loading-older?
         loading-fw? @!loading-newer?
         w-override  @!width-override
+        remote-on?  @!remote-enabled?
+        remote-ms   @!remote-delay-ms
+        r-stats     @!remote-stats
         report      @verifier/!test-report]
     [:div {:style {:display "flex" :height "100vh" :width "100vw" :background "#313338" :color "#dbdee1" :font-family "Inter, sans-serif"}}
      [:div {:style {:width (if (and (:running? report) w-override) "220px" "420px")
@@ -142,20 +165,54 @@
                                           :append-fn!          append-live-item!
                                           :toggle-defer-fn!    toggle-deferred!
                                           :inject-chaos-fn!    inject-chaos!
-                                          :!focus-mode?        !focus-mode?
-                                          :!jump-target-id     !jump-target-id
-                                          :append-batch-fn!    append-newer-batch!})}
+                                          :!focus-mode?            !focus-mode?
+                                          :!jump-target-id         !jump-target-id
+                                          :append-batch-fn!        append-newer-batch!
+                                          :set-remote-deferred-fn! set-remote-deferred!
+                                          :flush-remote-caches-fn! flush-remote-caches!
+                                          :!remote-stats           !remote-stats})}
         (if (:running? report) "Running Empirical Suite..." "Run Automated Empirical Suite")]
        [:button {:on-click reset-harness!} "Reset Corpus (100 Items)"]
        [:button {:on-click prepend-older-batch!} "Prepend 25 Older Items"]
        [:button {:on-click append-live-item!} "Append 1 Live Item"]
-       [:button {:on-click toggle-deferred!} "Toggle Worker ^:defer Previews"]]
+       [:button {:on-click toggle-deferred!} "Toggle Worker ^:defer Previews"]
+       [:button
+        {:style    {:background    (if remote-on? "#2dc770" "#4e5058")
+                    :color         "#fff"
+                    :border        "none"
+                    :padding       "6px 10px"
+                    :border-radius "4px"
+                    :font-weight   600
+                    :cursor        "pointer"}
+         :on-click #(set-remote-deferred! (not remote-on?) remote-ms)}
+        (str "Real Remote ^:defer Fetches: " (if remote-on? "ON" "OFF"))]
+       [:div {:style {:display "flex" :gap "6px" :align-items "center" :font-size "12px"}}
+        [:button {:style {:flex 1} :on-click flush-remote-caches!} "Flush & Re-fetch"]
+        (for [ms [60 150 400]]
+          ^{:key ms}
+          [:button
+           {:style    {:padding    "4px 6px"
+                       :background (if (= remote-ms ms) "#5865f2" "#2b2d31")
+                       :color      "#fff"
+                       :border     "1px solid #1e1f22"
+                       :cursor     "pointer"}
+            :on-click #(set-remote-deferred! remote-on? ms)}
+           (str ms "ms")])]]
+
+      [:div {:style {:padding "8px 10px" :background "#2b2d31" :border-radius "6px" :font-size "12px" :font-family "monospace"}}
+       [:div {:style {:font-weight 600 :margin-bottom "4px" :font-family "Inter, sans-serif"}}
+        "Remote ^:defer Fetch Status"]
+       [:div (str "Previews: " (:success r-stats 0) " ok | "
+                  (:loading r-stats 0) " loading | "
+                  (:error r-stats 0) " 404-collapsed")]
+       [:div (str "Replies:  " (:replies-success r-stats 0) " ok | "
+                  (:replies-loading r-stats 0) " loading")]]
 
       (when (seq (:results report))
         [:div {:style {:background "#2b2d31" :padding "10px" :border-radius "6px" :font-size "12px" :display "flex" :flex-direction "column" :gap "6px"}}
          [:div {:style {:font-weight 700 :color (if (:all-passed? report) "#2dc770" "#f04747")}}
           (if (:running? report)
-            "Suite In Progress..."
+            (str "Suite In Progress" (when-let [s (:current-step report)] (str " — " s)))
             (if (:all-passed? report) "ALL INVARIANTS PASSED" "INVARIANT FAILURE DETECTED"))]
          (for [{:keys [name pass? metric]} (:results report)]
            ^{:key name}
@@ -219,24 +276,40 @@
         :render-item              hydrator/render-virtual-tile
         :render-empty-state       (fn [] [:div.timeline-empty "Empty Timeline"])
         :render-measuring-sticks  (fn [ref-fn] [spec/timeline-measuring-sticks ref-fn])
-        :render-jump-button       (fn [do-jump! is-focused?]
+        :render-jump-button       (fn [do-jump! is-focused? new-count]
                                     [:button.jump-to-bottom
-                                     {:on-click do-jump!}
-                                     (if is-focused? "Return to Live" "Jump to Bottom")])}]]]))
+                                     {:class    (when (and (not is-focused?) (pos? (or new-count 0)))
+                                                  "has-new-messages")
+                                      :on-click do-jump!}
+                                     (cond
+                                       is-focused?             "Return to Live"
+                                       (= new-count 1)         "1 new message"
+                                       (pos? (or new-count 0)) (str new-count " new messages")
+                                       :else                   "Jump to Bottom")])}]]]))
 
 (defn init! []
   (ensure-harness-styles!)
+  (when-let [old-w @!worker]
+    (.terminate old-w))
   (let [w (js/Worker. "/js/compiled/worker.js")]
+    (set! (.-onerror w)
+          (fn [e]
+            (js/console.error "[Harness Worker Error]" (.-message e) e)))
     (set! (.-onmessage w)
           (fn [e]
-            (let [data (.-data e)]
-              (when (= (gobj/get data "type") "virtualizer:layout-ready")
+            (let [data (.-data e)
+                  t    (gobj/get data "type")]
+              (cond
+                (= t "virtualizer:layout-ready")
                 (let [ast-nodes    (gobj/get data "ast-nodes")
                       lambda-paths (gobj/get data "lambda-paths")
                       mis          (js->clj (gobj/get data "mismeasured") :keywordize-keys true)
                       hydrated     (hydrator/hydrate-stream-batch! ast-nodes lambda-paths)]
                   (reset! !mismeasured mis)
-                  (reset! !hydrated-items hydrated))))))
+                  (reset! !hydrated-items hydrated))
+
+                (= t "virtualizer:remote-stats")
+                (reset! !remote-stats (js->clj (gobj/get data "stats") :keywordize-keys true))))))
     (reset! !worker w)
     (send-worker! {:op        :set-items
                    :stream-id "harness-room"

@@ -4,9 +4,10 @@
             [virtualizer.harness.spec :as spec]))
 
 (defonce !test-report
-  (r/atom {:running? false
-           :completed? false
-           :results []}))
+  (r/atom {:running?     false
+           :completed?   false
+           :current-step nil
+           :results      []}))
 
 (defn- scroll-container []
   (.querySelector js/document ".timeline-messages"))
@@ -83,19 +84,26 @@
 
 (defn run-suite! [{:keys [reset-fn! !width-override !hydrated-items !mismeasured !focus-mode? !jump-target-id
                           !forward-load-count prepend-fn! append-fn! append-batch-fn!
-                          toggle-defer-fn! inject-chaos-fn!]}]
+                          toggle-defer-fn! inject-chaos-fn!
+                          set-remote-deferred-fn! flush-remote-caches-fn! !remote-stats]}]
   (when-not (:running? @!test-report)
-    (reset! !test-report {:running? true :completed? false :results []})
-    (let [record! (fn [entry]
+    (reset! !test-report {:running? true :completed? false :current-step "Booting suite..." :results []})
+    (let [step!   (fn [label]
+                    (swap! !test-report assoc :current-step label)
+                    (js/console.info "[Verifier]" label))
+          record! (fn [entry]
                     (swap! !test-report update :results conj entry))]
       (go
-        (let [container (scroll-container)]
-          (when container
-            (when reset-fn!
-              (reset-fn!))
-            (set! (.-scrollTop container) 0)
-            (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
-            (<! (timeout 350))
+        (try
+          (let [container (scroll-container)]
+            (when container
+              (step! "Resetting corpus")
+              (when reset-fn!
+                (reset-fn!))
+              (set! (.-scrollTop container) 0)
+              (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+              (<! (timeout 350))
+              (step! "1. Multi-Width Subpixel Layout Parity")
 
             (let [widths      [420 640 880 nil]
                   width-stats (atom [])]
@@ -359,9 +367,178 @@
               (record! {:name   "10. Prolonged Endurance Scroll + Concurrent Async Mutation Anchor Lock (120 Frames)"
                         :pass?  (and (>= @checked-f 100) (zero? @anchor-drops) (<= @max-skip 1.0))
                         :metric (str "checked " @checked-f " endurance frames with live appends & media resizes, max skip = "
-                                     (.toFixed (js/Number @max-skip) 3) "px, anchor-drops = " @anchor-drops)}))))
+                                     (.toFixed (js/Number @max-skip) 3) "px, anchor-drops = " @anchor-drops)}))
 
-        (let [final-results (:results @!test-report)
-              all-passed?   (every? :pass? final-results)]
-          (swap! !test-report assoc :running? false :completed? true :all-passed? all-passed?)
-          (set! js/window.__VIRTUALIZER_TEST_REPORT__ (clj->js @!test-report)))))))
+            ;; 11. Real js/fetch ^:defer Lifecycle (Skeleton -> Rich Card + ^:react <img> -> 404 Collapse)
+            (when (and set-remote-deferred-fn! flush-remote-caches-fn! !remote-stats)
+              (step! "11. Real js/fetch ^:defer Lifecycle")
+              (set-remote-deferred-fn! false 70)
+              (flush-remote-caches-fn!)
+              (set! (.-scrollTop container) -1400)
+              (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+              (<! (timeout 260))
+              (js/console.info "[Verifier 11a] settled scroll at -1400, enabling remote fetches")
+              (let [anchor-el (pick-mid-viewport-item container)
+                    anchor-id (when anchor-el (.getAttribute anchor-el "data-item-id"))
+                    before-y  (relative-top container anchor-el)]
+                (set-remote-deferred-fn! true 70)
+                (loop [waited 0]
+                  (let [st     @!remote-stats
+                        imgs   (array-seq (.querySelectorAll container ".embed-thumbnail-img"))
+                        skels  (.-length (.querySelectorAll container ".link-preview-container.is-loading"))
+                        ready? (and (>= waited 250)
+                                    (zero? (:loading st 0))
+                                    (zero? (:replies-loading st 0))
+                                    (zero? skels)
+                                    (pos? (:success st 0))
+                                    (every? #(and (.-complete %) (pos? (.-naturalWidth %))) imgs))]
+                    (when (zero? (mod waited 400))
+                      (js/console.info "[Verifier 11b] waited=" waited "stats=" (pr-str st) "skels=" skels "imgs=" (count imgs) "ready?=" ready?))
+                    (when (and (< waited 3500) (not ready?))
+                      (<! (timeout 40))
+                      (recur (+ waited 40)))))
+                (js/console.info "[Verifier 11c] poll finished, settling 250ms")
+                (<! (timeout 250))
+                (let [after-el    (when anchor-id
+                                    (.querySelector container (str "[data-item-id=\"" anchor-id "\"]")))
+                      after-y     (relative-top container after-el)
+                      drift       (if (and (some? before-y) (some? after-y))
+                                    (js/Math.abs (- after-y before-y))
+                                    999.0)
+                      cards-cnt   (.-length (.querySelectorAll container ".rich-embed-card"))
+                      imgs        (array-seq (.querySelectorAll container ".embed-thumbnail-img"))
+                      imgs-ok     (count (filter #(and (.-complete %) (pos? (.-naturalWidth %))) imgs))
+                      skels-left  (.-length (.querySelectorAll container ".link-preview-container.is-loading"))
+                      replies-ok  (.-length (.querySelectorAll container "[data-reply-state=\"resolved\"]"))
+                      st          @!remote-stats
+                      geo         (audit-contiguous-geometry container)]
+                  (record! {:name   "11. Real js/fetch ^:defer Lifecycle (Skeleton -> Rich Card + ^:react <img> -> 404 Collapse)"
+                            :pass?  (and (>= cards-cnt 1)
+                                         (>= imgs-ok 1)
+                                         (zero? skels-left)
+                                         (<= drift 1.0)
+                                         (:pass? geo))
+                            :metric (str "cards = " cards-cnt
+                                         ", loaded imgs = " imgs-ok
+                                         ", 404-collapsed = " (:error st 0)
+                                         ", async replies = " replies-ok
+                                         ", stuck skeletons = " skels-left
+                                         ", anchor shift = " (.toFixed (js/Number drift) 3) "px"
+                                         ", max gap = " (.toFixed (js/Number (:max-gap-px geo)) 3) "px")})))
+
+              ;; 12. Offscreen ^:defer Resolution & Lazy Viewport Re-Hydration (!dirty-offscreen-ids)
+              (step! "12. Offscreen ^:defer Resolution & Lazy Re-Hydration")
+              (set-remote-deferred-fn! false 260)
+              (flush-remote-caches-fn!)
+              (set! (.-scrollTop container) -1800)
+              (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+              (<! (timeout 260))
+              ;; Kick off slow remote fetches while at -1800, then immediately scroll away to bottom (0)
+              (set-remote-deferred-fn! true 260)
+              (<! (timeout 50))
+              (set! (.-scrollTop container) 0)
+              (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+              ;; Wait until in-flight offscreen fetches have all completed while we remain at bottom
+              (loop [waited 0]
+                (let [st @!remote-stats]
+                  (when (and (< waited 2500)
+                             (or (< waited 450)
+                                 (pos? (:loading st 0))
+                                 (pos? (:replies-loading st 0))))
+                    (<! (timeout 40))
+                    (recur (+ waited 40)))))
+              ;; Now scroll back up to -1800 so !dirty-offscreen-ids flushes lazily via :set-viewport
+              (set! (.-scrollTop container) -1800)
+              (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+              (<! (timeout 350))
+              (let [cards-cnt   (.-length (.querySelectorAll container ".rich-embed-card"))
+                    skels-left  (.-length (.querySelectorAll container ".link-preview-container.is-loading"))
+                    stale-rep   (.-length (.querySelectorAll container "[data-reply-state=\"loading\"]"))
+                    geo         (audit-contiguous-geometry container)]
+                (record! {:name   "12. Offscreen ^:defer Remote Resolution & Lazy Viewport Re-Hydration"
+                          :pass?  (and (>= cards-cnt 1)
+                                       (zero? skels-left)
+                                       (zero? stale-rep)
+                                       (:pass? geo))
+                          :metric (str "re-hydrated cards = " cards-cnt
+                                       ", stuck skeletons = " skels-left
+                                       ", stale replies = " stale-rep
+                                       ", max gap = " (.toFixed (js/Number (:max-gap-px geo)) 3) "px")}))
+
+              ;; 13. Active Scroll During Live Remote ^:defer & ^:react Image Loads (Scroll-Pause Flush)
+              (step! "13. Active Scroll During Live Remote ^:defer Loads")
+              (set! (.-scrollTop container) -1600)
+              (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+              (<! (timeout 260))
+              (set-remote-deferred-fn! true 90)
+              (flush-remote-caches-fn!)
+              (let [steps        [-42 -58 -76 48 64 -54 -82 52 70 -46 -62 56]
+                    max-jitter   (atom 0.0)
+                    anchor-drops (atom 0)
+                    checked-f    (atom 0)]
+                (dotimes [f 60]
+                  (let [raw-step  (nth steps (mod f (count steps)))
+                        cur-st    (.-scrollTop container)
+                        max-s     (max 0 (- (.-scrollHeight container) (.-clientHeight container)))
+                        next-st   (min -200.0 (max (- (max 300.0 (- max-s 250.0))) (+ cur-st raw-step)))
+                        act-step  (- next-st cur-st)
+                        anchor-el (pick-mid-viewport-item container)
+                        anchor-id (when anchor-el (.getAttribute anchor-el "data-item-id"))
+                        before-y  (relative-top container anchor-el)]
+                    (set! (.-scrollTop container) next-st)
+                    (.dispatchEvent container (js/Event. "scroll" #js {:bubbles true}))
+                    (<! (timeout 22))
+                    (let [after-el (when anchor-id
+                                     (.querySelector container (str "[data-item-id=\"" anchor-id "\"]")))
+                          after-y  (relative-top container after-el)]
+                      (if (and (some? before-y) (some? after-y))
+                        (let [expected-dy (- act-step)
+                              actual-dy   (- after-y before-y)
+                              jitter      (js/Math.abs (- actual-dy expected-dy))]
+                          (swap! checked-f inc)
+                          (when (> jitter @max-jitter)
+                            (reset! max-jitter jitter)))
+                        (when (some? before-y)
+                          (swap! anchor-drops inc))))))
+                ;; Wait past the 150ms scroll-end debounce so !pending-defer-check? flushes cleanly
+                (loop [waited 0]
+                  (let [st    @!remote-stats
+                        skels (.-length (.querySelectorAll container ".link-preview-container.is-loading"))]
+                    (when (and (< waited 2500)
+                               (or (< waited 400)
+                                   (pos? (:loading st 0))
+                                   (pos? skels)))
+                      (<! (timeout 40))
+                      (recur (+ waited 40)))))
+                (<! (timeout 200))
+                (let [cards-cnt  (.-length (.querySelectorAll container ".rich-embed-card"))
+                      skels-left (.-length (.querySelectorAll container ".link-preview-container.is-loading"))
+                      geo        (audit-contiguous-geometry container)]
+                  (record! {:name   "13. Active Scroll During Live Remote ^:defer & ^:react Image Loads"
+                            :pass?  (and (>= @checked-f 50)
+                                         (zero? @anchor-drops)
+                                         (<= @max-jitter 1.5)
+                                         (>= cards-cnt 1)
+                                         (zero? skels-left)
+                                         (:pass? geo))
+                            :metric (str "checked " @checked-f " frames, max jitter = "
+                                         (.toFixed (js/Number @max-jitter) 3)
+                                         "px, drops = " @anchor-drops
+                                         ", settled cards = " cards-cnt
+                                         ", stuck skeletons = " skels-left)})))
+              (set-remote-deferred-fn! false 100)
+              (flush-remote-caches-fn!))))
+          (catch :default e
+            (js/console.error "[Verifier] Suite crashed:" e)
+            (record! {:name   (str "Suite Exception (" (:current-step @!test-report) ")")
+                      :pass?  false
+                      :metric (str e)}))
+          (finally
+            (let [final-results (:results @!test-report)
+                  all-passed?   (and (seq final-results) (every? :pass? final-results))]
+              (swap! !test-report assoc
+                     :running?     false
+                     :completed?   true
+                     :current-step nil
+                     :all-passed?  all-passed?)
+              (set! js/window.__VIRTUALIZER_TEST_REPORT__ (clj->js @!test-report)))))))))

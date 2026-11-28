@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="220" height="170" viewBox="0 0 220 170">
+  <defs>
+    <linearGradient id="g2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#eb459e"/>
+      <stop offset="100%" stop-color="#5865f2"/>
+    </linearGradient>
+  </defs>
+  <rect width="220" height="170" rx="8" fill="url(#g2)"/>
+  <text x="110" y="78" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="15" font-weight="700">Remote Tall Embed</text>
+  <text x="110" y="104" text-anchor="middle" fill="#ffe6f3" font-family="monospace" font-size="12">220 x 170 SVG Fixture</text>
+</svg>

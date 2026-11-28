@@ -1,6 +1,6 @@
 {:deps {:aliases [:harness]}
 
- :dev-http {8085 "resources/public"}
+ :dev-http {8086 "resources/public"}
 
  :builds
  {:harness
@@ -13,7 +13,7 @@
    :modules
    {:shared
     {:entries [virtualizer.registry
-               virtualizer.protocol
+               virtualizer.spec
                virtualizer.harness.spec]}
 
     :main

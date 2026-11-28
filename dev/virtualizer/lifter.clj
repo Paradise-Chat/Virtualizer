@@ -11,7 +11,7 @@
    :registry-ns      'virtualizer.registry
    :wrap-all-defns?  true
    :skip-namespaces  #{'virtualizer.registry
-                       'virtualizer.protocol
+                       'virtualizer.spec
                        'virtualizer.core
                        'virtualizer.scroll
                        'virtualizer.metrics
@@ -127,7 +127,8 @@
          (let [v (try (z/sexpr loc) (catch Throwable _ nil))]
            (when (symbol? v)
              (let [s (name v)]
-               (when-not (or (str/includes? s ".")
+               (when-not (or (some? (namespace v))
+                             (str/includes? s ".")
                              (str/includes? s "/")
                              (str/starts-with? s "-")
                              (str/starts-with? s "?")
@@ -340,9 +341,6 @@
             (do
               (io/make-parents out-file)
               (io/copy f out-file))))))))
-
-(defonce _initial-extract
-  (process-directory default-config))
 
 (defn hook
   {:shadow.build/stage :configure}

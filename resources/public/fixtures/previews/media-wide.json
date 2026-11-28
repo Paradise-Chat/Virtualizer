@@ -1,0 +1,8 @@
+{
+  "site": "media.paradise.chat",
+  "title": "Wide Architecture Diagram (Remote SVG)",
+  "description": "Tests two-stage height growth: worker fetch resolves rich card, then main-thread ^:react <img> decodes and expands via ResizeObserver.",
+  "image": "/fixtures/images/thumb-wide.svg",
+  "imageWidth": 320,
+  "imageHeight": 140
+}

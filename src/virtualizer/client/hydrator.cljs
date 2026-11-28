@@ -254,6 +254,10 @@
               calc-h      (gobj/get layout-node "calc-height")
               layout-w    (gobj/get layout-node "layout-width")
               unread?     (gobj/get layout-node "unread?")
+              is-local?   (boolean (gobj/get layout-node "is-local?"))
+              is-own?     (boolean (gobj/get layout-node "is-own?"))
+              send-state  (when-let [ss (gobj/get layout-node "send-state")]
+                            (if (keyword? ss) ss (fast-keyword (str ss))))
               cached-wrap (when id (gobj/get !shallow-cache id))
               prev-map    (when cached-wrap (.-wrapped cached-wrap))
               final-node  (if (and prev-map
@@ -262,7 +266,10 @@
                                    (= height (:height prev-map))
                                    (= calc-h (:calc-height prev-map))
                                    (= layout-w (:layout-width prev-map))
-                                   (= unread? (:unread? prev-map)))
+                                   (= unread? (:unread? prev-map))
+                                   (= is-local? (:is-local? prev-map))
+                                   (= is-own? (:is-own? prev-map))
+                                   (= send-state (:send-state prev-map)))
                             prev-map
                             (let [wrapped {:id           id
                                            :type         (when-let [t (gobj/get layout-node "type")]
@@ -278,6 +285,9 @@
                                            :layout-width layout-w
                                            :ast-version  ast-ver
                                            :unread?      unread?
+                                           :is-local?    is-local?
+                                           :is-own?      is-own?
+                                           :send-state   send-state
                                            :read-by      (gobj/get layout-node "read-by")
                                            :worker-data  wd}]
                               (when id
@@ -288,6 +298,43 @@
           (aset compiled i final-node)
           (recur (inc i)))))
     (vec compiled)))
+
+(defonce !streams (r/atom {}))
+
+(defn sanitize-dispatch-context
+  "Re-frame interceptor `:before` fn that converts JS payloads emitted by
+   lifted worker lambdas into ClojureScript data before handlers execute."
+  [context]
+  (update-in context [:coeffects :event] fast-js->clj))
+
+(defn ingest-stream-batch!
+  "Hydrates a worker AST batch and stores it reactively under `[stream-id (keyword source)]`."
+  [stream-id source ast-nodes paths]
+  (let [compiled (hydrate-stream-batch! ast-nodes paths)]
+    (swap! !streams assoc-in [stream-id (keyword source)] compiled)
+    compiled))
+
+(defn get-stream
+  "Returns the hydrated vector for `[stream-id (keyword source)]`, defaulting to `[]`."
+  [stream-id source]
+  (get-in @!streams [stream-id (keyword source)] []))
+
+(defn get-stream-sources
+  "Returns the map of `{source -> hydrated-items}` for `stream-id`."
+  [stream-id]
+  (get @!streams stream-id {}))
+
+(defn clear-stream!
+  "Removes all sources (or a single `source`) for `stream-id` from `!streams`."
+  ([stream-id]
+   (swap! !streams dissoc stream-id))
+  ([stream-id source]
+   (swap! !streams update stream-id dissoc (keyword source))))
+
+(defn clear-all-streams!
+  "Clears all hydrated streams (e.g. on logout or account switch)."
+  []
+  (reset! !streams {}))
 
 (defn render-virtual-tile [layout-node]
   (let [id         (:id layout-node)

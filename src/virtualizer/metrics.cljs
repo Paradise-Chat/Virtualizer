@@ -88,6 +88,7 @@
   ([_!latest-items !measured on-dom-resize!]
    (let [!pending-updates (atom {})
          !flush-scheduled (atom false)
+         !micro-burst     (atom 0)
          flush-updates!   (fn []
                             (reset! !flush-scheduled false)
                             (let [updates @!pending-updates]
@@ -98,7 +99,14 @@
          schedule-flush!  (fn []
                             (when-not @!flush-scheduled
                               (reset! !flush-scheduled true)
-                              (js/queueMicrotask flush-updates!)))
+                              (let [n (swap! !micro-burst inc)]
+                                (if (<= n 6)
+                                  (js/queueMicrotask flush-updates!)
+                                  (js/setTimeout
+                                   (fn []
+                                     (reset! !micro-burst 0)
+                                     (flush-updates!))
+                                   0)))))
          queue-measurement! (fn [id entry]
                               (swap! !pending-updates assoc id entry)
                               (schedule-flush!))
@@ -154,20 +162,28 @@
    (let [!timer (atom nil)
          obs    (js/ResizeObserver.
                  (fn [entries]
-                   (let [el (.-target (aget entries 0))
-                         cw (.-clientWidth el)
-                         ch (.-clientHeight el)]
+                   (let [el (.-target (aget entries 0))]
                      (when-let [t @!timer]
                        (js/cancelAnimationFrame t))
                      (reset! !timer
                              (js/requestAnimationFrame
                               (fn []
                                 (reset! !timer nil)
-                                (when (and (pos? cw) (not= cw @!container-width))
-                                  (reset! !container-width cw))
-                                (when (and !client-height (pos? ch) (not= ch @!client-height))
-                                  (reset! !client-height ch))
-                                (r/flush)))))))]
+                                (when (and el (.-isConnected el))
+                                  (let [cw       (.-clientWidth el)
+                                        ch       (.-clientHeight el)
+                                        w-chg?   (and (pos? cw) (not= cw @!container-width))
+                                        prev-ch  (when !client-height @!client-height)
+                                        h-chg?   (and !client-height
+                                                      (pos? ch)
+                                                      (or (nil? prev-ch)
+                                                          (> (js/Math.abs (- ch prev-ch)) 2)))]
+                                    (when w-chg?
+                                      (reset! !container-width cw))
+                                    (when h-chg?
+                                      (reset! !client-height ch))
+                                    (when (or w-chg? h-chg?)
+                                      (r/flush))))))))))]
      {:observer obs :channel nil})))
 
 (defn observe! [obs-map el]

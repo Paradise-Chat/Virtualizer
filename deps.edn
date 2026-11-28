@@ -12,4 +12,5 @@
         jtk-dvlp/cljs-workers {:git/url "https://github.com/Paradise-Chat/cljs-workers.git"
                                :git/sha "9d52ca9097702ae640836b9b299a5720f312868a"}}
  :aliases
- {:harness {:replace-paths ["src-gen" "dev"]}}}
+ {:harness {:replace-paths ["src-gen" "dev"]}
+  :test    {:extra-paths ["src" "test"]}}}

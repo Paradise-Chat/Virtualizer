@@ -1,0 +1,8 @@
+{
+  "$msg-108": { "sender": "alice", "text": "Fetched remotely: make sure anchor compensation handles staggered embeds." },
+  "$msg-117": { "sender": "bob", "text": "Fetched remotely: offscreen ^:defer mutations should flush lazily when scrolled into view." },
+  "$msg-126": { "sender": "charlie", "text": "Fetched remotely: 404 previews should collapse from skeleton back to 0px cleanly." },
+  "$msg-135": { "sender": "alice", "text": "Fetched remotely: ^:react thumbnails load asynchronously on the main thread." },
+  "$msg-144": { "sender": "bob", "text": "Fetched remotely: chained ^:defer components preserve lexical click handlers." },
+  "default":  { "sender": "bob", "text": "Fetched remotely: resolved parent reply message body." }
+}
